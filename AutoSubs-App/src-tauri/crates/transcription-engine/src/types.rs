@@ -86,7 +86,7 @@ impl DiarizeBackend {
     pub fn resolve(requested: Option<Self>, max_speakers: Option<usize>) -> Self {
         match requested.unwrap_or_default() {
             Self::Sortformer
-                if max_speakers.is_some_and(|n| n > diarize::SORTFORMER_MAX_SPEAKERS) =>
+                if max_speakers.is_some_and(|n| n > 8) =>
             {
                 Self::Pyannote
             }
@@ -161,7 +161,17 @@ pub struct Segment {
     pub speaker_id: Option<String>,
 }
 
-pub use diarize::SpeechSegment;
+/// Audio span passed from VAD into the transcription engines.
+///
+/// This lives in the transcription crate so the balanced CPU build does not
+/// need to compile the optional speaker-diarization crate.
+#[derive(Debug, Clone)]
+pub struct SpeechSegment {
+    pub start: f64,
+    pub end: f64,
+    pub samples: Vec<i16>,
+    pub speaker_id: Option<String>,
+}
 
 #[cfg(test)]
 mod diarize_backend_tests {

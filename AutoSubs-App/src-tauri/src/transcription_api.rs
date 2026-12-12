@@ -232,6 +232,22 @@ pub async fn ensure_models<R: Runtime>(
 ) -> Result<EnsureModelsResponse, String> {
     use transcription_engine::Engine;
 
+    // A cancelled run can end before transcribe_audio is entered, which means
+    // that function never gets a chance to clear SHOULD_CANCEL. Reset it at the
+    // start of the next model-preparation phase so a later Generate action is
+    // not treated as an immediate cancellation after Resolve exports audio.
+    if let Ok(mut should_cancel) = SHOULD_CANCEL.lock() {
+        *should_cancel = false;
+    }
+    tracing::info!(
+        target: "autosubs::transcribe",
+        "ensure_models: starting model={} vad={} diarize={} forced_alignment={}",
+        request.model,
+        request.enable_vad.unwrap_or(false),
+        request.enable_diarize.unwrap_or(false),
+        request.enable_forced_alignment.unwrap_or(false),
+    );
+
     let cache_dir = get_cache_dir(app.clone()).map_err(|e| format!("Failed to get cache directory: {e}"))?;
     let engine = Engine::new(EngineConfig {
         cache_dir,
@@ -271,7 +287,12 @@ pub async fn ensure_models<R: Runtime>(
     let cfg = engine
         .prepare_models(&options, Some(&progress), Some(&is_cancelled))
         .await
-        .map_err(|e| format!("Failed to prepare models: {e:#}"))?;
+        .map_err(|e| {
+            tracing::error!(target: "autosubs::transcribe", "ensure_models: failed: {e:#}");
+            format!("Failed to prepare models: {e:#}")
+        })?;
+
+    tracing::info!(target: "autosubs::transcribe", "ensure_models: ready");
 
     Ok(EnsureModelsResponse {
         asr_model_path: cfg.asr_model_path.ok_or_else(|| "ASR model path missing".to_string())?,
@@ -703,6 +724,7 @@ fn wd_to_app_segment(seg: &WDSegment) -> Segment {
                 start: w.start,
                 end: w.end,
                 probability: w.probability,
+                emphasized: None,
             })
             .collect()
     });
@@ -879,15 +901,22 @@ pub async fn reformat_subtitles(
     // Convert back to app segments
     let result: Vec<Segment> = formatted
         .iter()
-        .map(|seg| {
+        .enumerate()
+        .map(|(segment_index, seg)| {
             let words = seg.words.as_ref().map(|words| {
                 words
                     .iter()
-                    .map(|w| WordTimestamp {
+                    .enumerate()
+                    .map(|(word_index, w)| WordTimestamp {
                         word: w.text.clone(),
                         start: w.start,
                         end: w.end,
                         probability: w.probability,
+                        emphasized: segments
+                            .get(segment_index)
+                            .and_then(|original| original.words.as_ref())
+                            .and_then(|original_words| original_words.get(word_index))
+                            .and_then(|original_word| original_word.emphasized),
                     })
                     .collect()
             });

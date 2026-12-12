@@ -594,6 +594,7 @@
     "replaceAll": "Alle ersetzen ({{count}})"
   },
   "captions": {
+    "preview": { "title": "Untertitelvorschau", "approximate": "App-Vorschau · Endansicht in Resolve", "chooseStyle": "Untertitelstil wählen", "pause": "Vorschau pausieren", "play": "Vorschau abspielen", "edit": "Stil bearbeiten", "font": "Schrift", "fontStyle": "Schriftschnitt", "chooseFontStyle": "Stil wählen", "searchFont": "Installierte Schriftarten suchen", "noFonts": "Keine passende Schriftart", "fontUnavailable": "Installierte Schriftart wählen", "size": "Größe", "fill": "Füllung", "outline": "Kontur", "shadow": "Schatten", "highlight": "Hervorhebung", "saveCopy": "Als neuen Stil speichern", "save": "Stil speichern" },
     "track": {
       "label": "Ausgabespur",
       "placeholder": "Spur wählen",
@@ -635,7 +636,11 @@
       "success": "{{count}} Untertitelclips aktualisiert",
       "noMatches": "Keine passenden AutoSubs-Clips gefunden",
       "partial": "{{updated}} aktualisiert, {{failed}} fehlgeschlagen",
-      "failed": "Timeline-Stile konnten nicht geändert werden"
+      "failed": "Timeline-Stile konnten nicht geändert werden",
+      "scopeCurrent": "Ausgewählte Caption",
+      "scopeTrack": "Captions dieser Spur",
+      "scopeAll": "Alle Transkript-Captions",
+      "sourceCurrent": "Auswahlstil kopieren"
     },
     "send": {
       "adding": "Wird gesendet...",

@@ -594,6 +594,7 @@
     "replaceAll": "Tout remplacer ({{count}})"
   },
   "captions": {
+    "preview": { "title": "Aperçu des sous-titres", "approximate": "Aperçu app · Rendu final dans Resolve", "chooseStyle": "Choisir un style", "pause": "Mettre en pause", "play": "Lire l’aperçu", "edit": "Modifier le style", "font": "Police", "fontStyle": "Style de police", "chooseFontStyle": "Choisir un style", "searchFont": "Chercher les polices installées", "noFonts": "Aucune police correspondante", "fontUnavailable": "Choisir une police installée", "size": "Taille", "fill": "Remplissage", "outline": "Contour", "shadow": "Ombre", "highlight": "Surlignage", "saveCopy": "Enregistrer comme nouveau style", "save": "Enregistrer le style" },
     "track": {
       "label": "Piste de sortie",
       "placeholder": "Choisir une piste",
@@ -635,7 +636,11 @@
       "success": "{{count}} clips de sous-titres actualisés",
       "noMatches": "Aucun clip AutoSubs correspondant",
       "partial": "{{updated}} actualisés, {{failed}} en échec",
-      "failed": "Impossible d’actualiser les styles"
+      "failed": "Impossible d’actualiser les styles",
+      "scopeCurrent": "Sous-titre sélectionné",
+      "scopeTrack": "Sous-titres de la piste",
+      "scopeAll": "Tous ceux du transcript",
+      "sourceCurrent": "Copier le style choisi"
     },
     "send": {
       "adding": "Envoi en cours...",

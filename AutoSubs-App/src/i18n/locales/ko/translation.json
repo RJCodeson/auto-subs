@@ -594,6 +594,7 @@
     "title": "단어 찾기/바꾸기"
   },
   "captions": {
+    "preview": { "title": "자막 미리보기", "approximate": "앱 미리보기 · 최종 화면은 Resolve", "chooseStyle": "자막 스타일 선택", "pause": "미리보기 일시정지", "play": "미리보기 재생", "edit": "스타일 편집", "font": "글꼴", "fontStyle": "글꼴 스타일", "chooseFontStyle": "스타일 선택", "searchFont": "설치된 글꼴 검색", "noFonts": "일치하는 글꼴 없음", "fontUnavailable": "설치된 글꼴 선택", "size": "크기", "fill": "채우기", "outline": "윤곽선", "shadow": "그림자", "highlight": "강조", "saveCopy": "새 스타일로 저장", "save": "스타일 저장" },
     "track": {
       "label": "출력 트랙",
       "placeholder": "트랙 선택",
@@ -635,7 +636,11 @@
       "success": "자막 클립 {{count}}개 업데이트됨",
       "noMatches": "일치하는 AutoSubs 클립이 없습니다",
       "partial": "{{updated}}개 업데이트, {{failed}}개 실패",
-      "failed": "타임라인 스타일을 업데이트하지 못했습니다"
+      "failed": "타임라인 스타일을 업데이트하지 못했습니다",
+      "scopeCurrent": "선택한 자막",
+      "scopeTrack": "이 트랙의 자막",
+      "scopeAll": "전체 대본 자막",
+      "sourceCurrent": "선택한 스타일 복사"
     },
     "send": {
       "adding": "전송 중...",

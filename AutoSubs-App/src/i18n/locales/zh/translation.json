@@ -594,6 +594,7 @@
     "replaceAll": "全部替换（{{count}}）"
   },
   "captions": {
+    "preview": { "title": "字幕预览", "approximate": "应用预览 · 最终效果以 Resolve 为准", "chooseStyle": "选择字幕样式", "pause": "暂停预览", "play": "播放预览", "edit": "编辑样式", "font": "字体", "fontStyle": "字体样式", "chooseFontStyle": "选择样式", "searchFont": "搜索已安装字体", "noFonts": "没有匹配的字体", "fontUnavailable": "选择已安装字体", "size": "大小", "fill": "填充", "outline": "描边", "shadow": "阴影", "highlight": "高亮", "saveCopy": "另存为新样式", "save": "保存样式" },
     "track": {
       "label": "输出轨道",
       "placeholder": "选择轨道",
@@ -635,7 +636,11 @@
       "success": "已更新 {{count}} 个字幕片段",
       "noMatches": "未找到匹配的 AutoSubs 片段",
       "partial": "已更新 {{updated}} 个，失败 {{failed}} 个",
-      "failed": "无法更新时间线样式"
+      "failed": "无法更新时间线样式",
+      "scopeCurrent": "所选字幕",
+      "scopeTrack": "此轨道的字幕",
+      "scopeAll": "此转录的全部字幕",
+      "sourceCurrent": "复制所选字幕样式"
     },
     "send": {
       "adding": "正在发送...",

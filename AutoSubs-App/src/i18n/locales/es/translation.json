@@ -594,6 +594,7 @@
     "replaceAll": "Reemplazar todo ({{count}})"
   },
   "captions": {
+    "preview": { "title": "Vista previa de subtítulos", "approximate": "Vista en app · Resultado en Resolve", "chooseStyle": "Elegir estilo", "pause": "Pausar vista previa", "play": "Reproducir vista previa", "edit": "Editar estilo", "font": "Fuente", "fontStyle": "Estilo de fuente", "chooseFontStyle": "Elegir estilo", "searchFont": "Buscar fuentes instaladas", "noFonts": "No hay fuentes coincidentes", "fontUnavailable": "Elige una fuente instalada", "size": "Tamaño", "fill": "Relleno", "outline": "Contorno", "shadow": "Sombra", "highlight": "Resaltado", "saveCopy": "Guardar como estilo nuevo", "save": "Guardar estilo" },
     "track": {
       "label": "Pista de salida",
       "placeholder": "Elige una pista",
@@ -635,7 +636,11 @@
       "success": "Se actualizaron {{count}} clips",
       "noMatches": "No se encontraron clips de AutoSubs",
       "partial": "{{updated}} actualizados, {{failed}} con error",
-      "failed": "No se pudieron actualizar los estilos"
+      "failed": "No se pudieron actualizar los estilos",
+      "scopeCurrent": "Subtítulo seleccionado",
+      "scopeTrack": "Subtítulos de esta pista",
+      "scopeAll": "Todos los del texto",
+      "sourceCurrent": "Copiar estilo elegido"
     },
     "send": {
       "adding": "Enviando...",

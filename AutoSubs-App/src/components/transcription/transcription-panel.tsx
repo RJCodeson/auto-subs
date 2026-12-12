@@ -45,9 +45,7 @@ export function TranscriptionPanel({
     audioInputMode,
     enableDTW,
     enableForcedAlignment,
-    enableGpu,
     enableVad,
-    enableDiarize,
     maxSpeakers,
     diarizeBackend,
     textDensity,
@@ -72,9 +70,7 @@ export function TranscriptionPanel({
       audioInputMode: s.audioInputMode,
       enableDTW: s.enableDTW,
       enableForcedAlignment: s.enableForcedAlignment,
-      enableGpu: s.enableGpu,
       enableVad: s.enableVad,
-      enableDiarize: s.enableDiarize,
       maxSpeakers: s.maxSpeakers,
       diarizeBackend: s.diarizeBackend,
       textDensity: s.textDensity,
@@ -91,6 +87,9 @@ export function TranscriptionPanel({
       subSlateMilestoneShown: s.subSlateMilestoneShown,
     })),
   );
+  // Balanced Resolve edition: speaker detection is intentionally excluded.
+  const enableDiarize = false;
+  const enableGpu = false;
   const updateSetting = useSettingsStore((s) => s.updateSetting);
   const { modelsState, checkDownloadedModels } = useModels();
   const {
@@ -166,6 +165,10 @@ export function TranscriptionPanel({
   const isSmallScreen = useMediaQuery("(max-width: 640px)");
   const progressContainerRef = React.useRef<HTMLDivElement>(null);
   const lastSubtitleLoadKeyRef = React.useRef<string | null>(null);
+  // Prevent a double-click or a stale UI event from starting two timeline
+  // exports/transcriptions at once. Resolve serializes those requests, so the
+  // second call otherwise looks like an export that never finishes.
+  const transcriptionStartRef = React.useRef(false);
 
   const handleSelectedFileChange = React.useCallback((file: string | null) => {
     setFileInput(file);
@@ -274,6 +277,11 @@ export function TranscriptionPanel({
   ]);
 
   const handleStartTranscription = async () => {
+    if (transcriptionStartRef.current || isProcessing || isExporting) {
+      console.warn("[AutoSubs] Ignoring duplicate transcription start request");
+      return;
+    }
+
     if (effectiveMode === "timeline" && !timelineInfo.timelineId) {
       console.error("No timeline selected");
       return;
@@ -293,19 +301,20 @@ export function TranscriptionPanel({
       return;
     }
 
+    transcriptionStartRef.current = true;
     setIsProcessing(true);
     setTranscriptionProgress(0);
     clearProgressSteps();
 
-    setupEventListeners({
-      targetLanguage,
-      language,
-      enableForcedAlignment: willUseForcedAlignment,
-      enableDiarize,
-      audioInputMode: effectiveMode,
-    });
-
     try {
+      setupEventListeners({
+        targetLanguage,
+        language,
+        enableForcedAlignment: willUseForcedAlignment,
+        enableDiarize,
+        audioInputMode: effectiveMode,
+      });
+
       const speakerLimit =
         typeof maxSpeakers === "number" && !isNaN(maxSpeakers)
           ? Math.floor(maxSpeakers) || null
@@ -423,6 +432,7 @@ export function TranscriptionPanel({
       const { title, message, detail } = describeError(error, fallbackTitle);
       showError({ title, message, detail });
     } finally {
+      transcriptionStartRef.current = false;
       setIsProcessing(false);
       setTranscriptionProgress(0);
       setIsExporting(false);

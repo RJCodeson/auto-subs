@@ -15,6 +15,7 @@
     "dev:mac:arm64": "tauri dev --features mac-aarch -- --no-default-features",
     "dev:mac:x86_64": "tauri dev --features mac-x86_64 -- --no-default-features",
     "dev:win": "tauri dev --features windows -- --no-default-features",
+    "dev:win:cpu": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-win-cpu.ps1",
     "dev:linux": "tauri dev --features linux -- --no-default-features",
     "build:win": "dotenv -- npm run tauri build -- -- --no-default-features --features windows",
     "build:linux": "dotenv -- npm run tauri build -- --no-default-features --features linux",

@@ -17,6 +17,7 @@ export function subtitleToBackendSegment(subtitle: Subtitle): BackendSegment {
             start: Number(w.start),
             end: Number(w.end),
             probability: w.probability,
+            emphasized: w.emphasized,
         })),
     };
 }
@@ -56,6 +57,7 @@ function backendSegmentToSubtitle(segment: BackendSegment, id: number): Subtitle
             start: w.start,
             end: w.end,
             probability: w.probability,
+            emphasized: w.emphasized,
             line_number: wordLineMap[i] ?? 0,
         })) ?? [],
     };

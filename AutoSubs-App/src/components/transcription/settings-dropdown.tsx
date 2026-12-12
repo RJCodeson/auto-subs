@@ -48,7 +48,7 @@ export function SettingsDropdown() {
 
   const managerModels: Model[] = [
     ...modelsState,
-    ...downloadedAuxiliaryModels(downloadedModelValues, maxSpeakers, diarizeBackend),
+    ...downloadedAuxiliaryModels(downloadedModelValues, maxSpeakers, diarizeBackend, false),
   ];
 
   const handleThemeChange = (themeValue: string) => {

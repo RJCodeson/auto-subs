@@ -21,6 +21,10 @@
 -- `npm run setup-resolve` replaces the placeholder below with the absolute path
 -- to the repo's `src-tauri/resources` folder.
 local resources_folder = [[__AUTOSUBS_RESOURCES_FOLDER__]]
+local mailbox_dir = [[__AUTOSUBS_MAILBOX_DIR__]]
+local embedded_modules = {
+__AUTOSUBS_EMBEDDED_MODULES__
+}
 
 if resources_folder == "__AUTOSUBS_RESOURCES_FOLDER__" then
     error(
@@ -30,15 +34,69 @@ if resources_folder == "__AUTOSUBS_RESOURCES_FOLDER__" then
     )
 end
 
--- Load the bootstrap via loadfile (the sandboxed scripting state has no
--- require/package); it sets up module loading and starts the core server.
+-- Resolve 21 Free has no dofile/loadfile. The development setup embeds the
+-- modules in this launcher and compiles them with loadstring instead.
 -- mode = "manual": running this script restarts the bridge against your repo
 -- checkout (it stops any running bridge first, including one a 3.10.0 startup
 -- scriptlib left behind).
 local bootstrap_path = resources_folder .. "/modules/bootstrap.lua"
-local boot = assert(loadfile(bootstrap_path))()
+_G.AUTOSUBS_MODULE_SOURCES = embedded_modules
+-- Resolve keeps globals alive when a Workspace script is run again. Clear the
+-- development module cache so the restarted bridge actually uses the current
+-- embedded sources instead of reusing the previous autosubs_core.lua.
+_G.AutoSubs_loaded = {}
+-- Keep diagnostics in TEMP because the mailbox directory may not exist yet
+-- when Resolve is started before the desktop app sends its first request.
+local status_root = os.getenv("TEMP") or os.getenv("TMP") or mailbox_dir
+local status_file = status_root .. "\\autosubs-resolve-launcher-status.txt"
+local function write_status(value)
+    local fu = rawget(_G, "fusion") or rawget(_G, "fu")
+    if fu and type(fu.OpenFile) == "function" then
+        local opened, file = pcall(fu.OpenFile, fu, status_file, rawget(_G, "FILE_MODE_WRITE") or 2)
+        if opened and file then
+            local wrote = pcall(file.WriteLine, file, tostring(value))
+            pcall(file.Close, file)
+            if wrote then
+                return
+            end
+        end
+    end
+    if bmd and type(bmd.writestring) == "function" then
+        pcall(bmd.writestring, status_file, tostring(value))
+    end
+end
+write_status("launcher started")
+print("AutoSubs (Dev): launcher started")
+local boot_source = assert(embedded_modules["bootstrap"], "embedded bootstrap is missing")
+local boot_chunk, boot_load_error = loadstring(boot_source, "@" .. bootstrap_path)
+if not boot_chunk then
+    error("AutoSubs (Dev): bootstrap compile failed: " .. tostring(boot_load_error))
+end
+local boot = boot_chunk()
+if type(boot) ~= "function" then
+    error("AutoSubs (Dev): bootstrap did not return a function")
+end
 
 -- No executable path is needed in dev mode: the core server never launches the
 -- desktop app while dev mode is enabled.
-return boot(resources_folder, "", true, { mode = "manual" })
+local ok, result, boot_error = pcall(boot, resources_folder, "", true, {
+    mode = "manual",
+    platform = "Windows",
+    mailbox_dir = mailbox_dir,
+})
+if not ok or result == false then
+    local detail = tostring(boot_error or result)
+    write_status("startup failed: " .. detail)
+    print("AutoSubs (Dev): startup failed: " .. detail)
+    local debug_global = rawget(_G, "debug")
+    if debug_global and type(debug_global.traceback) == "function" then
+        print(debug_global.traceback(tostring(result), 2))
+    end
+    return nil
+end
+-- Init runs the resident loop. Returning means it has stopped, not that the
+-- freshly installed bridge is running. Never report this as startup success.
+write_status("bridge stopped (resident loop returned)")
+print("AutoSubs (Dev): bridge stopped (resident loop returned)")
+return result
 

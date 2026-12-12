@@ -45,7 +45,7 @@ export const DEFAULT_SETTINGS: Settings = {
   targetLanguage: "en",
   enableDTW: true, // gpu enabled by default on mac and linux, disabled by default on windows
   enableForcedAlignment: false,
-  enableGpu: true,
+  enableGpu: false,
   enableVad: true,
   enableDiarize: false,
   maxSpeakers: null,
@@ -104,27 +104,27 @@ export function normalizePersistedSettings(persisted: unknown): Partial<Settings
   } = persisted as Record<string, unknown>;
 
   const next = rest as Partial<Settings>;
+  // These legacy fields are consumed only by the migration below.
+  void captionMode;
+  void selectedTemplate;
 
   if (isCaptionStyle(captionStyle)) {
-    next.captionStyle = captionStyle;
+    // The old regular-Resolve/Text+ source is no longer a placement mode. It
+    // cannot carry the AutoSubs Inspector controls, so migrate old saved
+    // selections to the bundled animated preset instead of silently creating
+    // clips that the word-animation pipeline cannot recognize.
+    next.captionStyle = captionStyle.source === "resolve"
+      ? { source: "autosubs", presetId: DEFAULT_PRESET_ID }
+      : captionStyle;
     return next;
   }
 
-  const templateName =
-    selectedTemplate && typeof selectedTemplate === "object"
-      ? (selectedTemplate as { value?: unknown }).value
-      : undefined;
-
-  if (captionMode === "regular" && typeof templateName === "string" && templateName) {
-    next.captionStyle = { source: "resolve", templateName };
-  } else {
-    // Anything else (including a missing mode) lands on the animated default,
-    // which is what every install has shipped with.
-    next.captionStyle = {
-      source: "autosubs",
-      presetId: typeof presetId === "string" && presetId ? presetId : DEFAULT_PRESET_ID,
-    };
-  }
+  // Legacy regular-mode settings also migrate to the one animated pipeline.
+  // Keep the old fields readable, but never emit a plain Text+ placement.
+  next.captionStyle = {
+    source: "autosubs",
+    presetId: typeof presetId === "string" && presetId ? presetId : DEFAULT_PRESET_ID,
+  };
 
   return next;
 }

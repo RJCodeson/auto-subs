@@ -31,6 +31,7 @@ mod logging;
 mod resolve_bridge;
 mod resolve_scripts;
 mod resolve_launcher;
+mod installed_fonts;
 mod adobe_bridge;
 mod cli;
 #[cfg(target_os = "macos")]
@@ -708,7 +709,8 @@ fn main() {
             cli::install_cli_command,
             cli::uninstall_cli_command,
             resolve_launcher::open_from_resolve_status,
-            resolve_launcher::set_open_from_resolve
+            resolve_launcher::set_open_from_resolve,
+            installed_fonts::list_installed_fonts
         ])
         .build(tauri::generate_context!())
         .expect("error while building Tauri application")

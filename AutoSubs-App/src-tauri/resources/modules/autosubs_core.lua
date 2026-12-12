@@ -5,7 +5,8 @@
 -- Resolve 21.1 sandboxes the Lua state that runs Workspace > Scripts scripts:
 -- io, ffi, package, require, os.execute and bmd.readdir are all nil here.
 -- Modules are loaded via AutoSubs_require (see bootstrap.lua) and the bridge
--- to the desktop app is a file mailbox (request.lua read via loadfile;
+-- to the desktop app is a file mailbox (request.lua read via
+-- AutoSubs_loadfile/Fusion:OpenFile on newer Resolve versions;
 -- responses written to Fusion.prefs via SetPrefs/SavePrefs).
 
 -- Shared access to the Resolve / Fusion scripting environment (see resolve_env.lua).
@@ -44,6 +45,13 @@ local resources_path
 local main_app
 -- Full path to the mailbox request file the desktop app writes (set in Init).
 local REQUEST_FILE
+local ACK_FILE
+local RESPONSE_FILE
+local HANDSHAKE_STATUS_FILE
+local PATCH_STATUS_FILE
+local PLACEMENT_STATUS_FILE
+local REPLY_FILES
+local load_lua_file = rawget(_G, "AutoSubs_loadfile") or loadfile
 
 -- Load Resolve objects
 local projectManager = resolve:GetProjectManager()
@@ -85,6 +93,11 @@ end
 -- CancelPresetEdit. Holds just enough Resolve handles to read the tool's input
 -- values and tear the temporary clip down again.
 local presetEditSession = nil
+-- One-shot diagnostic for the most recent caption-generation request. It is
+-- written beside the patch scan status after the request completes so a user
+-- can verify which template actually produced the timeline clips.
+local last_caption_placement = nil
+local upgrade_caption_timeline_item
 
 -- Global state for export operations
 local currentExportJob = {
@@ -243,21 +256,52 @@ local function get_root_subfolder(rootFolder, folderName)
 end
 
 local function find_template_item(folder, templateName)
-    local template, sourceBin
     templateName = resolve_template_name(templateName)
     -- The bundled animated template is versioned ("AutoSubs Caption <date>"),
     -- so an older caption-bin.drb or a version skew between builds must still
-    -- match. Any other name is compared exactly.
+    -- match. Any other name is compared exactly. Do not return the first match:
+    -- failed template-update attempts can leave several AutoSubs bins behind,
+    -- and Resolve does not guarantee media-pool traversal order.
     local wantsAnimated = caption_style.is_autosubs_template(templateName)
+    local candidates = {}
     walk_media_pool(folder, function(clip, clipFolder)
         local clipName = clip_property(clip, "Clip Name")
         if clipName == templateName or (wantsAnimated and caption_style.is_autosubs_template(clipName)) then
-            template = clip
-            sourceBin = clipFolder
-            return true
+            local version = 0
+            if caption_style.is_autosubs_template(clipName) then
+                local suffix = clipName:sub(#caption_style.DISPLAY_NAME + 2)
+                local digits = suffix:gsub("[^0-9]", "")
+                version = tonumber(digits) or 0
+            end
+            table.insert(candidates, {
+                clip = clip,
+                folder = clipFolder,
+                name = clipName,
+                exact = clipName == templateName,
+                inAutoSubsBin = call_api(clipFolder, "GetName") == AUTOSUBS_BIN,
+                version = version,
+            })
         end
     end)
-    return template, sourceBin
+
+    table.sort(candidates, function(a, b)
+        -- The requested build wins over every fallback. If it is not present,
+        -- use the newest version, then prefer the canonical AutoSubs bin.
+        if a.exact ~= b.exact then return a.exact end
+        if a.version ~= b.version then return a.version > b.version end
+        if a.inAutoSubsBin ~= b.inAutoSubsBin then return a.inAutoSubsBin end
+        return tostring(a.name) > tostring(b.name)
+    end)
+
+    local selected = candidates[1]
+    if not selected then return nil, nil, nil end
+    if #candidates > 1 then
+        print(string.format(
+            "[AutoSubs] Template selection: requested=%s selected=%s candidates=%d",
+            tostring(templateName), tostring(selected.name), #candidates
+        ))
+    end
+    return selected.clip, selected.folder, selected.name
 end
 
 local function delete_obsolete_caption_templates(autosubsFolder, currentTemplate)
@@ -682,6 +726,24 @@ function GetExportProgress()
             renderInProgress = result
         end
 
+        -- Resolve 21 can leave IsRenderingInProgress() true for a short time
+        -- after the render job has already reached 100% or reported an error.
+        -- Read the job status as well so the frontend does not poll forever in
+        -- that stale state.
+        local liveJobStatus = nil
+        pcall(function()
+            liveJobStatus = project:GetRenderJobStatus(currentExportJob.pid)
+        end)
+        if type(liveJobStatus) == "table" then
+            local liveError = liveJobStatus["Error"]
+            local liveCompletion = tonumber(liveJobStatus["CompletionPercentage"])
+            if liveError and tostring(liveError) ~= "" then
+                renderInProgress = false
+            elseif liveCompletion and liveCompletion >= 100 then
+                renderInProgress = false
+            end
+        end
+
         if renderInProgress then
             -- Progress check using playhead position compared to 'mark in' and 'mark out' points (better than job status)
             local timeline = project:GetCurrentTimeline()
@@ -692,11 +754,14 @@ function GetExportProgress()
             local playheadPosition = timecode.frame_from_timecode(currentTimecode, tonumber(frameRate))
 
             -- Get mark in and out from audioInfo (already in frames)
-            local markIn = currentExportJob.audioInfo.markIn
-            local markOut = currentExportJob.audioInfo.markOut
+            local markIn = currentExportJob.audioInfo and currentExportJob.audioInfo.markIn
+            local markOut = currentExportJob.audioInfo and currentExportJob.audioInfo.markOut
 
             -- Calculate progress percentage
-            currentExportJob.progress = math.floor(((playheadPosition - markIn) / (markOut - markIn)) * 100 + 0.5)
+            if markIn and markOut and markOut > markIn then
+                currentExportJob.progress = math.max(0, math.min(99,
+                    math.floor(((playheadPosition - markIn) / (markOut - markIn)) * 100 + 0.5)))
+            end
 
             return {
                 active = true,
@@ -728,11 +793,12 @@ function GetExportProgress()
                 end
             end
 
+            local numericCompletion = tonumber(completionPercentage)
             local detail
             if jobError and tostring(jobError) ~= "" then
                 detail = tostring(jobError)
-            elseif type(completionPercentage) == "number" and completionPercentage < 100 then
-                detail = "Render job incomplete (" .. tostring(completionPercentage) .. "%)"
+            elseif numericCompletion and numericCompletion < 100 then
+                detail = "Render job incomplete (" .. tostring(numericCompletion) .. "%)"
                 if jobStatus then
                     detail = detail .. ": " .. tostring(jobStatus)
                 end
@@ -743,7 +809,7 @@ function GetExportProgress()
             -- job with a real error is never restarted.
             if detail and not currentExportJob.cancelled
                 and (jobError == nil or tostring(jobError) == "")
-                and (completionPercentage == nil or completionPercentage == 0)
+                and (numericCompletion == nil or numericCompletion == 0)
                 and not currentExportJob.restartAttempted then
                 currentExportJob.restartAttempted = true
                 print("[AutoSubs] Render job never started; attempting one restart")
@@ -971,6 +1037,28 @@ end
 -- positional argument.
 function ExportAudio(req)
     local outputDir, inputTracks, exportRange = req.outputDir, req.inputTracks, req.exportRange
+    -- Do not start a second Resolve render when the UI sends a duplicate
+    -- request while the first export is still being polled. This is especially
+    -- easy to trigger when Resolve is busy switching to the Deliver page.
+    if currentExportJob.active then
+        local rendering = false
+        pcall(function() rendering = project:IsRenderingInProgress() end)
+        if rendering then
+            return {
+                error = true,
+                message = "Audio export is already in progress",
+                detail = "AutoSubs is already exporting the selected timeline audio"
+            }
+        end
+
+        -- The render stopped but the previous poll never reached cleanup.
+        -- Clear that stale bookkeeping before accepting a new export instead
+        -- of leaving the frontend in an endless exporting state.
+        print("[AutoSubs] Clearing stale export state before starting a new export")
+        currentExportJob.active = false
+        pcall(reset_tracks)
+        pcall(cleanup_render_job)
+    end
     -- Drop leftover AutoSubs render jobs from earlier exports so the Deliver
     -- queue stays clean. With nothing rendering this is unconditionally safe;
     -- a queued-but-dead one can also leave IsRenderingInProgress() stuck true.
@@ -1221,6 +1309,53 @@ local function sanitize_track_index(timeline, trackIndex, markIn, markOut)
     return math.floor(numeric)
 end
 
+local CAPTION_TRACK_NAME = "AutoSubs Captions"
+
+local function is_caption_track_name(name)
+    return name == CAPTION_TRACK_NAME or
+        (type(name) == "string" and name:match("^AutoSubs Captions %d+$") ~= nil)
+end
+
+-- The default caption destination is always a named video track above the edit.
+-- Reuse it only when it is still the top track and the requested range is clear.
+-- Never fall back to video track 1 if Resolve refuses to create or name it.
+local function ensure_caption_track(timeline, subtitles, frameRate, timelineStart)
+    local top = timeline:GetTrackCount("video")
+    local firstFrame = to_frames(subtitles[1]["start"], frameRate) + timelineStart
+    local lastFrame = to_frames(subtitles[#subtitles]["end"], frameRate) + timelineStart
+    if top > 0 and is_caption_track_name(timeline:GetTrackName("video", top)) then
+        local clear = true
+        for _, item in ipairs(timeline:GetItemListInTrack("video", top) or {}) do
+            if item:GetStart() < lastFrame and item:GetEnd() > firstFrame then
+                clear = false
+                break
+            end
+        end
+        if clear then return top, nil end
+    end
+
+    local captionTracks = 0
+    for index = 1, top do
+        if is_caption_track_name(timeline:GetTrackName("video", index)) then
+            captionTracks = captionTracks + 1
+        end
+    end
+    local name = captionTracks == 0 and CAPTION_TRACK_NAME or
+        (CAPTION_TRACK_NAME .. " " .. tostring(captionTracks + 1))
+    local addedOk, added = pcall(timeline.AddTrack, timeline, "video")
+    local index = timeline:GetTrackCount("video")
+    if not addedOk or added == false or index ~= top + 1 then
+        return nil, "Resolve could not create a caption video track above the edit"
+    end
+    local namedOk, named = pcall(timeline.SetTrackName, timeline, "video", index, name)
+    if not namedOk or named == false or timeline:GetTrackName("video", index) ~= name then
+        pcall(timeline.DeleteTrack, timeline, "video", index)
+        return nil, "Resolve could not verify the new AutoSubs Captions track name"
+    end
+    print("[AutoSubs] Caption destination: " .. name .. " (video track " .. index .. ")")
+    return index, nil
+end
+
 -- Check for existing clips on a track that would conflict with new subtitles
 -- Returns conflict info: { hasConflicts, conflictingClips: [{start, end, name}], trackName }
 function CheckTrackConflicts(req)
@@ -1375,22 +1510,28 @@ local function get_template(rootFolder, templateName, timeline)
     local templateItem = nil
     local resolvedName = templateName -- tracks which template was actually found
     if templateName ~= nil and templateName ~= "" then
-        templateItem = get_template_item(rootFolder, templateName)
+        local actualName
+        templateItem, _, actualName = get_template_item(rootFolder, templateName)
+        resolvedName = actualName or resolvedName
     end
     -- If the template wasn't found, auto-import the default caption-bin.drb
     -- if it hasn't been tried for this project yet, then retry the lookup.
     if not templateItem and templateName ~= nil and templateName ~= "" then
         ensure_default_template(rootFolder)
-        templateItem = get_template_item(rootFolder, templateName)
+        local actualName
+        templateItem, _, actualName = get_template_item(rootFolder, templateName)
+        resolvedName = actualName or resolvedName
     end
     if not templateItem then
-        templateItem = get_template_item(rootFolder, "Default Template")
-        resolvedName = "Default Template"
+        local actualName
+        templateItem, _, actualName = get_template_item(rootFolder, "Default Template")
+        resolvedName = actualName or "Default Template"
     end
     -- Final fallback: the bundled animated caption template.
     if not templateItem then
-        templateItem = get_template_item(rootFolder, ANIMATED_CAPTION)
-        resolvedName = ANIMATED_CAPTION
+        local actualName
+        templateItem, _, actualName = get_template_item(rootFolder, ANIMATED_CAPTION)
+        resolvedName = actualName or ANIMATED_CAPTION
     end
     if not templateItem then
         return nil, nil, "Could not find subtitle template '" .. tostring(templateName) ..
@@ -1404,7 +1545,11 @@ local function get_template(rootFolder, templateName, timeline)
 end
 
 local function apply_conflict_mode(timeline, subtitles, trackIndex, conflictMode, frame_rate, timelineStart)
-    if conflictMode == "new_track" then
+    -- The app's normal Resolve workflow passes a nil conflict mode. Treat that
+    -- as "new track when the requested track is occupied" so captions never
+    -- land on top of the user's main video and cause Resolve to ripple/push
+    -- the edit. Explicit replace/skip modes retain their original behavior.
+    if conflictMode == "new_track" or conflictMode == nil then
         local existingClips = timeline:GetItemListInTrack("video", trackIndex)
         if existingClips and #existingClips > 0 then
             local firstSubStart = to_frames(subtitles[1]["start"], frame_rate) + timelineStart
@@ -1417,9 +1562,18 @@ local function apply_conflict_mode(timeline, subtitles, trackIndex, conflictMode
                 end
             end
             if hasConflict then
-                trackIndex = timeline:GetTrackCount("video") + 1
-                timeline:AddTrack("video")
-                print("[AutoSubs] Created new track: " .. trackIndex)
+                local beforeCount = timeline:GetTrackCount("video")
+                local addOk, addResult = pcall(timeline.AddTrack, timeline, "video")
+                local afterCount = timeline:GetTrackCount("video")
+                if not addOk or addResult == false or afterCount <= beforeCount then
+                    return trackIndex, subtitles, {
+                        error = true,
+                        message = "Could not create a dedicated caption track",
+                        detail = "Resolve refused to add a video track for AutoSubs captions"
+                    }
+                end
+                trackIndex = afterCount
+                print("[AutoSubs] Created dedicated caption track: " .. trackIndex)
             else
                 print("[AutoSubs] No conflicts on track " .. trackIndex .. ", using existing track")
             end
@@ -1572,8 +1726,8 @@ local function find_subtitle_clips(timeline, transcriptId, subtitles, targetSpea
                 local comp = timelineItem:GetFusionCompByIndex(1)
                 if not comp then return end
 
-                local autosubsTool = comp:FindTool("AutoSubs")
-                local template = comp:FindTool("Template") or comp:FindToolByID("TextPlus")
+                local autosubsTool = caption_style.find_autosubs_tool(comp)
+                local template = caption_style.find_text_tool(comp)
                 local styleTool = autosubsTool or template
                 if not styleTool then return end
 
@@ -1641,6 +1795,10 @@ end
 --   skippedBounds      -- count of segments dropped for falling outside the
 --                         timeline (whisper can emit slightly negative starts,
 --                         and transcripts can be longer than the timeline).
+--   placements         -- the timeline placement data used by the Edit Title
+--                         insertion path. It is kept separate from clipList
+--                         because Resolve's AppendToTimeline rejects unknown
+--                         keys on some 21.x builds.
 -- A clipInfo outside the timeline bounds (or with a non-integer frame) can make
 -- Resolve reject or dead-handle the whole batch, so out-of-bounds segments are
 -- dropped here rather than left to fail inside the append.
@@ -1649,6 +1807,7 @@ local function build_clip_list(subtitles, speakers, speakersExist, trackIndex, t
     local joinThreshold = frame_rate
     local clipList = {}
     local clipSubtitleIndex = {}
+    local placements = {}
     local skippedBounds = 0
     local prevClip, prevClipEnd = nil, nil -- last emitted clip + its exclusive end frame
     for i, subtitle in ipairs(subtitles) do
@@ -1699,6 +1858,7 @@ local function build_clip_list(subtitles, speakers, speakersExist, trackIndex, t
             if frames_between < joinThreshold then
                 prevClip.endFrame = math.max(1, math.floor(
                     prevClip.endFrame + (frames_between / frame_rate) * template_frame_rate + 0.5))
+                placements[#placements].durationFrames = timeline_pos - prevClip.recordFrame
             end
         end
 
@@ -1716,6 +1876,11 @@ local function build_clip_list(subtitles, speakers, speakersExist, trackIndex, t
 
         table.insert(clipList, newClip)
         table.insert(clipSubtitleIndex, i)
+        table.insert(placements, {
+            recordFrame = newClip.recordFrame,
+            trackIndex = itemTrack,
+            durationFrames = clip_timeline_duration,
+        })
         prevClip, prevClipEnd = newClip, timeline_pos + clip_timeline_duration
         ::continue::
     end
@@ -1725,7 +1890,207 @@ local function build_clip_list(subtitles, speakers, speakersExist, trackIndex, t
             skippedBounds))
     end
 
-    return clipList, clipSubtitleIndex, skippedBounds
+    return clipList, clipSubtitleIndex, skippedBounds, placements
+end
+
+-- Edit Inspector controls are published by an Edit-page Fusion Title, not by
+-- an ordinary Text+ composition appended from a media-pool DRB. Resolve's
+-- scripting API exposes the former through InsertFusionTitleIntoTimeline, but
+-- does not expose a duration or track argument, so placement is completed with
+-- MoveItems and SetRightOffset after insertion.
+local function edit_title_timecode(timeline, frame, frame_rate)
+    local drop = nil
+    pcall(function() drop = timeline:GetSetting("timelineDropFrameTimecode") end)
+    return timecode.timecode_from_frame_auto(frame, frame_rate, drop)
+end
+
+local function set_edit_title_duration(timelineItem, durationFrames)
+    if not timelineItem or type(timelineItem.GetDuration) ~= "function"
+        or type(timelineItem.SetRightOffset) ~= "function" then
+        return false, "Resolve does not expose title duration controls"
+    end
+
+    local desired = math.max(1, math.floor(tonumber(durationFrames) or 1))
+    local okCurrent, current = pcall(timelineItem.GetDuration, timelineItem)
+    current = okCurrent and tonumber(current) or nil
+    if not current then
+        return false, "could not read inserted title duration"
+    end
+    if math.abs(current - desired) < 0.5 then
+        return true
+    end
+
+    -- SetRightOffset expresses the number of source frames available on the
+    -- right side of the current edit point. For a newly inserted title this is
+    -- the least destructive way to trim/extend while keeping the start frame
+    -- fixed. Verify the result because Resolve can clamp an offset silently.
+    local right = tonumber(timelineItem:GetRightOffset())
+    if not right then return false, "could not read title source offset" end
+    local offset = right + current - desired
+    local changed, result = pcall(timelineItem.SetRightOffset, timelineItem, offset, false, false)
+    if not changed or result == false then
+        return false, "Resolve rejected the title duration adjustment"
+    end
+
+    local okAfter, after = pcall(timelineItem.GetDuration, timelineItem)
+    after = okAfter and tonumber(after) or nil
+    if not after or math.abs(after - desired) >= 0.5 then
+        return false, string.format("title duration was %.0f frames; expected %.0f", after or -1, desired)
+    end
+    return true
+end
+
+-- Place captions as true Edit-page Fusion Title instances. This is the path
+-- that makes the macro's published controls appear in the Edit Inspector.
+-- Return nil on any failure so AddSubtitles can use the older media-pool path
+-- without leaving a partially generated caption set on the timeline.
+local function place_edit_title_clips(timeline, placements, titleName, frame_rate)
+    if not timeline or type(timeline.InsertFusionTitleIntoTimeline) ~= "function" then
+        return nil, "Resolve does not expose InsertFusionTitleIntoTimeline"
+    end
+    if type(placements) ~= "table" or #placements == 0 then
+        return nil, "no caption placements were supplied"
+    end
+
+    local originalTimecode = nil
+    pcall(function() originalTimecode = timeline:GetCurrentTimecode() end)
+    local inserted = {}
+    local targetTracks = {}
+    for _, placement in ipairs(placements) do
+        targetTracks[math.floor(tonumber(placement.trackIndex) or 0)] = true
+    end
+    local changedLocks = {}
+    local function restore_locks()
+        for index in pairs(changedLocks) do
+            pcall(timeline.SetTrackLock, timeline, "video", index, false)
+        end
+    end
+    if type(timeline.GetIsTrackLocked) ~= "function" or type(timeline.SetTrackLock) ~= "function" then
+        return nil, "Resolve does not expose video track locks for safe title insertion"
+    end
+    for index = 1, timeline:GetTrackCount("video") do
+        if not targetTracks[index] then
+            local readOk, locked = pcall(timeline.GetIsTrackLocked, timeline, "video", index)
+            if not readOk or locked == nil then
+                restore_locks()
+                return nil, "Could not read video track " .. index .. " lock state"
+            end
+            if not locked then
+                local lockOk, result = pcall(timeline.SetTrackLock, timeline, "video", index, true)
+                local verifyOk, nowLocked = pcall(timeline.GetIsTrackLocked, timeline, "video", index)
+                if not lockOk or result == false or not verifyOk or not nowLocked then
+                    restore_locks()
+                    return nil, "Could not protect video track " .. index .. " from title insertion"
+                end
+                changedLocks[index] = true
+            end
+        end
+    end
+    -- Snapshot all existing edits. Title insertion is only allowed after the
+    -- last occupied frame, never at a caption's destination inside the edit.
+    local existing = {}
+    for _, trackType in ipairs({ "video", "audio", "subtitle" }) do
+        for track = 1, timeline:GetTrackCount(trackType) do
+            for _, item in ipairs(timeline:GetItemListInTrack(trackType, track) or {}) do
+                existing[#existing + 1] = {
+                    item = item, startFrame = item:GetStart(), endFrame = item:GetEnd(),
+                }
+            end
+        end
+    end
+    local function verify_existing()
+        for _, saved in ipairs(existing) do
+            if saved.item:GetStart() ~= saved.startFrame or saved.item:GetEnd() ~= saved.endFrame then
+                return false
+            end
+        end
+        return true
+    end
+
+    local function cleanup()
+        if #inserted > 0 and type(timeline.DeleteClips) == "function" then
+            pcall(timeline.DeleteClips, timeline, inserted, false)
+        end
+        restore_locks()
+        if originalTimecode then
+            pcall(timeline.SetCurrentTimecode, timeline, originalTimecode)
+        end
+    end
+
+    for index, placement in ipairs(placements) do
+        local recordFrame = math.floor(tonumber(placement.recordFrame) or 0)
+        local trackIndex = math.max(1, math.floor(tonumber(placement.trackIndex) or 1))
+        local durationFrames = math.max(1, math.floor(tonumber(placement.durationFrames) or 1))
+
+        local parkedOk, parked = pcall(
+            timeline.SetCurrentTimecode,
+            timeline,
+            edit_title_timecode(timeline, math.ceil(timeline:GetEndFrame()) + math.ceil(frame_rate), frame_rate)
+        )
+        if not parkedOk or parked == false then
+            cleanup()
+            return nil, "could not move Resolve's playhead to caption " .. tostring(index)
+        end
+
+        local insertedOk, item = pcall(
+            timeline.InsertFusionTitleIntoTimeline,
+            timeline,
+            titleName
+        )
+        if not insertedOk or not is_live_item(item) then
+            cleanup()
+            return nil, "Resolve could not insert the Edit Title '" .. tostring(titleName) .. "'"
+        end
+        table.insert(inserted, item)
+
+        local insertedPosition = item:GetPosition()
+        if not insertedPosition or not targetTracks[insertedPosition.trackIndex] or not verify_existing() then
+            cleanup()
+            return nil, "Resolve inserted a title outside the caption track; generation stopped"
+        end
+
+        -- Trim before moving: the default title duration must never collide
+        -- with the next caption or extend over footage at its destination.
+        local durationOk, durationError = set_edit_title_duration(item, durationFrames)
+        if not durationOk then
+            cleanup()
+            return nil, "Resolve could not size caption " .. tostring(index) .. ": " .. tostring(durationError)
+        end
+
+        local movedOk, moved = pcall(
+            timeline.MoveItems,
+            timeline,
+            { item },
+            { trackIndex = trackIndex, startFrame = recordFrame },
+            false
+        )
+        if not movedOk or moved == false then
+            cleanup()
+            return nil, "Resolve could not place caption " .. tostring(index) ..
+                " on video track " .. tostring(trackIndex)
+        end
+
+        local position = item:GetPosition()
+        if not position or position.trackIndex ~= trackIndex or item:GetStart() ~= recordFrame
+            or not verify_existing() then
+            cleanup()
+            return nil, "Caption placement verification failed; generation stopped"
+        end
+        local comp = item:GetFusionCompByIndex(1)
+        local tool = comp and caption_style.find_autosubs_tool(comp)
+        if not tool or not caption_style.has_inspector_controls(tool) then
+            cleanup()
+            return nil, "Inserted title is missing the AutoSubs Inspector controls"
+        end
+        comp:SetData("AutoSubs.TemplateVersion", CAPTION_TEMPLATE_VERSION)
+        tool:SetData("AutoSubs.TemplateVersion", CAPTION_TEMPLATE_VERSION)
+    end
+
+    if originalTimecode then
+        pcall(timeline.SetCurrentTimecode, timeline, originalTimecode)
+    end
+    restore_locks()
+    return inserted, nil
 end
 
 -- Applies subtitle text + styling to each appended timeline item. Instead of
@@ -1736,7 +2101,8 @@ end
 -- caption_style.apply needs it to tell the bundled macro from a user's own
 -- title before running any helper the comp carries.
 local function apply_subtitle_text(timelineItems, clipCount, subtitles, clipSubtitleIndex, speakers,
-                                   speakersExist, presetSettings, speakerIndexById, transcriptId, templateName)
+                                   speakersExist, presetSettings, speakerIndexById, transcriptId, templateName,
+                                   upgradeExisting)
     local startTime = os.clock()
     local failed = 0
     local noFusionComp = 0
@@ -1766,6 +2132,25 @@ local function apply_subtitle_text(timelineItems, clipCount, subtitles, clipSubt
                 end
                 if fusionCompCount > 0 then
                     local comp = timelineItem:GetFusionCompByIndex(1)
+                    -- The media-pool template may still be an older copy. Make
+                    -- the newly placed clip use the current macro before text
+                    -- and style are applied, so new captions cannot silently
+                    -- reintroduce the retired slider or omit Match Style.
+                    -- The selected template can be an older/plain Text+ item
+                    -- from caption-bin.drb. This is still safe here because
+                    -- AddSubtitles owns the item it just appended; force the
+                    -- current macro so the resulting clip exposes the
+                    -- AutoSubs controls on Resolve's Edit-page Inspector.
+                    -- A title inserted through Resolve's Edit-page title API is
+                    -- already the Inspector-bound composition. Importing a
+                    -- Fusion comp into it can turn it back into an ordinary
+                    -- media-pool composition, so leave that host binding alone.
+                    if upgradeExisting ~= false then
+                        local upgradedComp = upgrade_caption_timeline_item(
+                            timelineItem, comp, templateName, true
+                        )
+                        if upgradedComp then comp = upgradedComp end
+                    end
                     local speaker = nil
                     if speakersExist then
                         speaker = get_speaker_from_id(speakers, subtitle.speaker_id, speakerIndexById)
@@ -1816,8 +2201,13 @@ end
 -- presetSettings: optional opaque table of AutoSubs Caption macro input values
 -- (captured via OpenPresetEdit/SavePresetEdit). Ignored for non-animated templates.
 function AddSubtitles(req)
-    local filePath, trackIndex, templateName = req.filePath, req.trackIndex, req.templateName
+    local filePath, trackIndex = req.filePath, req.trackIndex
     local conflictMode, presetSettings = req.conflictMode, req.presetSettings
+    -- Caption placement has one canonical path: the bundled AutoSubs macro,
+    -- which is a Text+ clip internally and carries the Inspector animation
+    -- controls. Ignore legacy regular-Resolve template selections so an old
+    -- persisted UI setting cannot create an unpatchable plain Text+ clip.
+    local templateName = ANIMATED_CAPTION_DISPLAY_NAME
     refresh_project()
     resolve:OpenPage("edit")
 
@@ -1853,19 +2243,24 @@ function AddSubtitles(req)
                 speakersExist = true
             end
 
-            trackIndex = sanitize_track_index(timeline, trackIndex, markIn, markOut)
-
             local frame_rate = tonumber(timeline:GetSetting("timelineFrameRate"))
             if not frame_rate then
                 return make_error("Failed to add subtitles", "Could not read the timeline frame rate")
             end
 
             local earlyResult = nil
-            trackIndex, subtitles, earlyResult = apply_conflict_mode(timeline, subtitles, trackIndex, conflictMode,
-                frame_rate,
-                timelineStart)
-            if earlyResult then
-                return earlyResult
+            if conflictMode == nil or conflictMode == "new_track" then
+                local trackError
+                trackIndex, trackError = ensure_caption_track(timeline, subtitles, frame_rate, timelineStart)
+                if not trackIndex then
+                    return make_error("Caption placement stopped", trackError)
+                end
+            else
+                -- Keep explicit replace/skip behavior for users who selected it.
+                trackIndex = sanitize_track_index(timeline, trackIndex, markIn, markOut)
+                trackIndex, subtitles, earlyResult = apply_conflict_mode(timeline, subtitles, trackIndex,
+                    conflictMode, frame_rate, timelineStart)
+                if earlyResult then return earlyResult end
             end
 
             speakers = sanitize_speaker_tracks(timeline, speakers, trackIndex, markIn, markOut)
@@ -1877,7 +2272,7 @@ function AddSubtitles(req)
                 return make_error("Template not found", templateErr)
             end
 
-            local clipList, clipSubtitleIndex, skippedBounds = build_clip_list(subtitles, speakers, speakersExist,
+            local clipList, clipSubtitleIndex, skippedBounds, placements = build_clip_list(subtitles, speakers, speakersExist,
                 trackIndex, templateItem, frame_rate, template_frame_rate, timelineStart, timeline:GetEndFrame(),
                 speakerIndexById)
 
@@ -1909,26 +2304,45 @@ function AddSubtitles(req)
                 end
             end
 
-            local appendOk, timelineItems = pcall(function()
-                return mediaPool:AppendToTimeline(clipList)
-            end)
-
-            -- A single bad clipInfo can make Resolve reject or return nil for
-            -- the whole batch on Resolve 21. Fall back to one append per clip so
-            -- the good ones still land; dead handles are retried below.
-            if not appendOk or type(timelineItems) ~= "table" or #timelineItems == 0 then
-                if not appendOk then
-                    print("[AutoSubs] Batch AppendToTimeline failed: " .. tostring(timelineItems))
-                else
-                    print("[AutoSubs] Batch AppendToTimeline returned no items; retrying per clip")
+            -- Preserve the title host that publishes the Edit Inspector. Titles
+            -- are created beyond the edit and trimmed before direct placement.
+            local timelineItems = nil
+            local placementMode = "edit-title"
+            local titleItems, titleError = place_edit_title_clips(
+                timeline, placements, ANIMATED_CAPTION_DISPLAY_NAME, frame_rate)
+            if titleItems then
+                timelineItems = titleItems
+            else
+                for ti in pairs(lockedTracks) do
+                    pcall(timeline.SetTrackLock, timeline, "video", ti, true)
                 end
-                timelineItems = {}
-                for i, clip in ipairs(clipList) do
-                    local oneOk, oneItems = pcall(function()
-                        return mediaPool:AppendToTimeline({ clip })
-                    end)
-                    if oneOk and type(oneItems) == "table" and oneItems[1] ~= nil then
-                        timelineItems[i] = oneItems[1]
+                return make_error("Caption placement stopped", titleError)
+            end
+            -- Retained only for the legacy media-pool recovery code below;
+            -- never silently substitute a clip with a missing Inspector.
+            if placementMode == "media-pool" then
+                local appendOk
+                appendOk, timelineItems = pcall(function()
+                    return mediaPool:AppendToTimeline(clipList)
+                end)
+
+                -- A single bad clipInfo can make Resolve reject or return nil for
+                -- the whole batch on Resolve 21. Fall back to one append per clip so
+                -- the good ones still land; dead handles are retried below.
+                if not appendOk or type(timelineItems) ~= "table" or #timelineItems == 0 then
+                    if not appendOk then
+                        print("[AutoSubs] Batch AppendToTimeline failed: " .. tostring(timelineItems))
+                    else
+                        print("[AutoSubs] Batch AppendToTimeline returned no items; retrying per clip")
+                    end
+                    timelineItems = {}
+                    for i, clip in ipairs(clipList) do
+                        local oneOk, oneItems = pcall(function()
+                            return mediaPool:AppendToTimeline({ clip })
+                        end)
+                        if oneOk and type(oneItems) == "table" and oneItems[1] ~= nil then
+                            timelineItems[i] = oneItems[1]
+                        end
                     end
                 end
             end
@@ -1974,76 +2388,70 @@ function AddSubtitles(req)
                 return nil
             end
 
-            -- timelineItems is aligned with clipList, not necessarily dense: a
-            -- clip the batch never placed leaves a hole, which counts as dead.
-            local deadIndices = {}
-            for i = 1, #clipList do
-                if not is_live_item(timelineItems[i]) then
-                    table.insert(deadIndices, i)
+            -- The Edit Title path already validates every item. Only the
+            -- compatibility path needs dead-handle recovery and fresh tracks.
+            if placementMode == "media-pool" then
+                -- timelineItems is aligned with clipList, not necessarily dense: a
+                -- clip the batch never placed leaves a hole, which counts as dead.
+                local deadIndices = {}
+                for i = 1, #clipList do
+                    if not is_live_item(timelineItems[i]) then
+                        table.insert(deadIndices, i)
+                    end
                 end
-            end
-            if #deadIndices > 0 then
-                print(string.format(
-                    "[AutoSubs] %d of %d appended clips are dead handles (blocked append), retrying on fresh video tracks",
-                    #deadIndices, #clipList))
-                -- Each source track gets its own fresh retry track so retries
-                -- preserve speaker-track separation instead of folding every
-                -- speaker onto one track.
-                local retryTrackBySource = {}
-                local retryTrackUsed = {}
-                local recovered = 0
-                for _, i in ipairs(deadIndices) do
-                    local clip = clipList[i]
-                    if clip then
-                        local sourceTrack = clip.trackIndex
-                        -- First-choice retry track for this source track:
-                        -- remembered even while it is empty so sibling clips of
-                        -- the same speaker track still land together.
-                        local retryTrack = retryTrackBySource[sourceTrack]
-                        if retryTrack == nil then
-                            retryTrack = add_fresh_track()
-                            retryTrackBySource[sourceTrack] = retryTrack
-                        end
-                        local placed = false
-                        for attempt = 1, 2 do
-                            if retryTrack == nil then break end
-                            clip.trackIndex = retryTrack
-                            local retryOk, retryItems = pcall(function()
-                                return mediaPool:AppendToTimeline({ clip })
-                            end)
-                            if retryOk and type(retryItems) == "table" and retryItems[1] and is_live_item(retryItems[1]) then
-                                timelineItems[i] = retryItems[1]
-                                retryTrackUsed[retryTrack] = true
-                                placed = true
-                                recovered = recovered + 1
-                                break
+                if #deadIndices > 0 then
+                    print(string.format(
+                        "[AutoSubs] %d of %d appended clips are dead handles (blocked append), retrying on fresh video tracks",
+                        #deadIndices, #clipList))
+                    -- Each source track gets its own fresh retry track for
+                    -- compatibility with Resolve builds that reject overlaps.
+                    local retryTrackBySource = {}
+                    local retryTrackUsed = {}
+                    local recovered = 0
+                    for _, i in ipairs(deadIndices) do
+                        local clip = clipList[i]
+                        if clip then
+                            local sourceTrack = clip.trackIndex
+                            local retryTrack = retryTrackBySource[sourceTrack]
+                            if retryTrack == nil then
+                                retryTrack = add_fresh_track()
+                                retryTrackBySource[sourceTrack] = retryTrack
                             end
-                            -- Overlapping sibling clips can collide on the same
-                            -- retry track, so the next attempt uses another
-                            -- fresh track; the map keeps pointing at the first
-                            -- choice for later siblings.
-                            retryTrack = nil
-                        end
-                        if not placed then
-                            print("[AutoSubs] Clip " .. i .. " could not be placed even on fresh tracks")
+                            local placed = false
+                            for attempt = 1, 2 do
+                                if retryTrack == nil then break end
+                                clip.trackIndex = retryTrack
+                                local retryOk, retryItems = pcall(function()
+                                    return mediaPool:AppendToTimeline({ clip })
+                                end)
+                                if retryOk and type(retryItems) == "table" and retryItems[1] and is_live_item(retryItems[1]) then
+                                    timelineItems[i] = retryItems[1]
+                                    retryTrackUsed[retryTrack] = true
+                                    placed = true
+                                    recovered = recovered + 1
+                                    break
+                                end
+                                retryTrack = nil
+                            end
+                            if not placed then
+                                print("[AutoSubs] Clip " .. i .. " could not be placed even on fresh tracks")
+                            end
                         end
                     end
-                end
-                -- Remove retry tracks where nothing landed (failed appends leave
-                -- empty tracks behind). Delete highest index first so earlier
-                -- indices stay valid.
-                for t = #createdTracks, 1, -1 do
-                    local idx = createdTracks[t]
-                    if not retryTrackUsed[idx] then
-                        local items = timeline:GetItemsInTrack("video", idx)
-                        if items == nil or next(items) == nil then
-                            timeline:DeleteTrack("video", idx)
+                    -- Remove retry tracks where nothing landed.
+                    for t = #createdTracks, 1, -1 do
+                        local idx = createdTracks[t]
+                        if not retryTrackUsed[idx] then
+                            local items = timeline:GetItemsInTrack("video", idx)
+                            if items == nil or next(items) == nil then
+                                timeline:DeleteTrack("video", idx)
+                            end
                         end
                     end
-                end
-                if recovered > 0 then
-                    print(string.format("[AutoSubs] Recovered %d of %d blocked clips onto fresh video tracks",
-                        recovered, #deadIndices))
+                    if recovered > 0 then
+                        print(string.format("[AutoSubs] Recovered %d of %d blocked clips onto fresh video tracks",
+                            recovered, #deadIndices))
+                    end
                 end
             end
 
@@ -2061,7 +2469,16 @@ function AddSubtitles(req)
             end
 
             local applyStats = apply_subtitle_text(timelineItems, #clipList, subtitles, clipSubtitleIndex, speakers,
-                speakersExist, presetSettings, speakerIndexById, transcriptId, resolvedTemplateName)
+                speakersExist, presetSettings, speakerIndexById, transcriptId, resolvedTemplateName,
+                placementMode ~= "edit-title")
+            last_caption_placement = string.format(
+                "resolve:caption-placement requested=%s resolved=%s mode=%s track=%s animated=%s total=%d failed=%d",
+                tostring(ANIMATED_CAPTION_DISPLAY_NAME), tostring(resolvedTemplateName),
+                tostring(placementMode),
+                tostring(trackIndex),
+                tostring(isAnimated), tonumber(applyStats and applyStats.total) or 0,
+                tonumber(applyStats and applyStats.failed) or 0
+            )
             if skippedBounds > 0 then
                 applyStats.failed = applyStats.failed + skippedBounds
                 applyStats.total = applyStats.total + skippedBounds
@@ -2113,6 +2530,11 @@ end
 
 function BatchApplyStyle(req)
     local filePath, targetSpeakerId, presetSettings = req.filePath, req.targetSpeakerId, req.presetSettings
+    local scope = req.scope or "all"
+    if scope ~= "all" and scope ~= "current" and scope ~= "track" then
+        return make_error("Invalid style scope", tostring(scope))
+    end
+    local source = req.source == "current" and "current" or "preset"
     refresh_project()
 
     local data, loadErr = load_subtitle_data(req)
@@ -2140,9 +2562,83 @@ function BatchApplyStyle(req)
         targetSpeakerId
     )
 
+    local selectedMatch = nil
+    if source == "current" or scope ~= "all" then
+        local selectionOk, selected = pcall(function() return timeline:GetSelectedClips() end)
+        if not selectionOk or type(selected) ~= "table" then
+            return make_error("Cannot read caption selection", "Resolve could not read the selected timeline clip")
+        end
+        local count, selectedItem = 0, nil
+        for _, item in pairs(selected) do count = count + 1; selectedItem = item end
+        if count ~= 1 then
+            return make_error("Select one caption", "Select exactly one AutoSubs caption in Resolve, then apply the style")
+        end
+        local selectedId = selectedItem:GetUniqueId()
+        for _, match in ipairs(matches) do
+            if selectedId and match.timelineItem:GetUniqueId() == selectedId then
+                selectedMatch = match
+                break
+            end
+        end
+        if not selectedMatch then
+            return make_error("Selected clip is not a matching caption", "Select an AutoSubs caption belonging to the loaded transcript")
+        end
+    end
+
+    -- When requested, use the live style from the selected caption
+    -- as the source. This is intentionally resolved before the optional
+    -- current-only filter so the same command can copy one edited caption to
+    -- every matching AutoSubs caption.
+    local liveSettings = nil
+    local liveSourceComp = nil
+    local liveVisualStyle = nil
+    if source == "current" then
+        local sourceMatch = selectedMatch
+        if not sourceMatch then
+            return make_error(
+                "Failed to copy live caption style",
+                "Move the playhead onto an AutoSubs caption, then try again"
+            )
+        end
+        liveSourceComp = sourceMatch.comp
+        -- Capture once before any target is changed, including the source.
+        liveVisualStyle = caption_style.read_textplus_style(liveSourceComp)
+        if sourceMatch.isAnimated then
+            local ok, result = pcall(caption_style.read, sourceMatch.styleTool)
+            if not ok then
+                return make_error("Failed to copy live caption style", tostring(result))
+            end
+            liveSettings = result
+        end
+    end
+
+    if scope == "current" then
+        matches = { selectedMatch }
+    elseif scope == "track" then
+        local onTrack = {}
+        for _, match in ipairs(matches) do
+            if match.trackIndex == selectedMatch.trackIndex then onTrack[#onTrack + 1] = match end
+        end
+        matches = onTrack
+    end
+    print(string.format("[AutoSubs] Style targets: scope=%s source=%s selected=%s track=%s targets=%d",
+        scope, source, tostring(selectedMatch and selectedMatch.timelineItem:GetUniqueId()),
+        tostring(selectedMatch and selectedMatch.trackIndex), #matches))
+
     local fontSwap = nil
     if presetSettings ~= nil and next(presetSettings) ~= nil and font_fallback then
         presetSettings, fontSwap = font_fallback.maybe_override(presetSettings, data["language"])
+    end
+
+    local attributesCopied = {}
+    if source == "current" then
+        local targets = {}
+        for _, match in ipairs(matches) do targets[#targets + 1] = match.timelineItem end
+        local attributesErr
+        attributesCopied, attributesErr = caption_style.copy_clip_attributes(selectedMatch.timelineItem, targets)
+        if not attributesCopied then
+            return make_error("Failed to paste Inspector Settings", attributesErr)
+        end
     end
 
     local updated = 0
@@ -2152,18 +2648,34 @@ function BatchApplyStyle(req)
 
     for _, match in ipairs(matches) do
         local ok, err = pcall(function()
-            local didUpdate = false
+            local didUpdate = attributesCopied[match.timelineItem:GetUniqueId()] == true
 
             local speaker = get_speaker_from_id(speakers, match.speakerId, speakerIndexById)
 
             if match.isAnimated then
-                local clipSettings = caption_style.with_speaker(presetSettings, speaker)
+                local baseSettings = caption_style.appearance_settings(
+                    source == "current" and liveSettings or presetSettings)
+                local clipSettings = source == "current"
+                    and caption_style.with_speaker(baseSettings, nil)
+                    or caption_style.with_speaker(baseSettings, speaker)
                 if next(clipSettings) ~= nil then
-                    caption_style.write(match.comp, match.styleTool, clipSettings)
-                    didUpdate = true
+                    local changed = caption_style.write_changed(
+                        match.comp,
+                        match.styleTool,
+                        clipSettings
+                    )
+                    didUpdate = changed > 0 or didUpdate
+                end
+                if source == "current" and liveSourceComp then
+                    local copied = caption_style.write_textplus_style(match.comp, liveVisualStyle)
+                    didUpdate = copied > 0 or didUpdate
                 end
             else
-                didUpdate = caption_style.apply_speaker_to_textplus(match.styleTool, speaker)
+                if source == "current" and liveSourceComp then
+                    didUpdate = caption_style.write_textplus_style(match.comp, liveVisualStyle) > 0 or didUpdate
+                else
+                    didUpdate = caption_style.apply_speaker_to_textplus(match.styleTool, speaker)
+                end
             end
 
             if didUpdate then
@@ -2384,6 +2896,10 @@ function GeneratePreview(req)
     local success, err = pcall(function()
         if timelineItem:GetFusionCompCount() > 0 then
             local comp = timelineItem:GetFusionCompByIndex(1)
+            local upgradedComp = upgrade_caption_timeline_item(
+                timelineItem, comp, templateName, true
+            )
+            if upgradedComp then comp = upgradedComp end
 
             -- A still frame cannot show the animation, so the preview text is
             -- given word timings that put it mid-reveal rather than blank.
@@ -2668,7 +3184,14 @@ function OpenPresetEdit(req)
         end
 
         local comp = timelineItem:GetFusionCompByIndex(1)
-        local tool = comp and comp:FindTool("AutoSubs")
+        local upgradedComp = upgrade_caption_timeline_item(
+            timelineItem, comp, ANIMATED_CAPTION, true
+        )
+        if upgradedComp then comp = upgradedComp end
+        local tool = comp and caption_style.find_autosubs_tool(comp)
+        if not comp or not tool then
+            error("The preview clip could not be upgraded to the AutoSubs caption macro")
+        end
 
         -- Seed with the preset's current look so editing starts from it
         -- rather than from the macro defaults. caption_style owns reading and
@@ -2816,29 +3339,38 @@ local handlers = {
     end,
 }
 
--- Write an ack / response for a request into Fusion.prefs. Rust polls the
--- prefs file on disk; SetPrefs + SavePrefs is the only channel back that the
--- sandboxed scripting state still allows.
-local function bridge_write(key, value)
-    if not fusion then
-        return
-    end
-    -- Retry a few times: SavePrefs can transiently fail while Resolve is
-    -- writing the file itself.
-    for _ = 1, 5 do
-        local ok = pcall(function()
-            fusion:SetPrefs(key, value)
-            fusion:SavePrefs()
-        end)
-        if ok then
-            return
+-- Resolve 21.1.2+ removed Fusion:SavePrefs and the ordinary Lua file APIs, but
+-- Fusion:OpenFile(path, 2):WriteLine(value) remains available. Keep a bmd
+-- fallback for intermediate Resolve builds that still expose it.
+local function bridge_write_file(path, value)
+    local mode = rawget(_G, "FILE_MODE_WRITE") or 2
+    if fusion and type(fusion.OpenFile) == "function" then
+        for _ = 1, 5 do
+            local opened, file = pcall(fusion.OpenFile, fusion, path, mode)
+            if opened and file then
+                local wrote = pcall(file.WriteLine, file, value)
+                pcall(file.Close, file)
+                if wrote then
+                    return true
+                end
+            end
+            bmd.wait(0.05)
         end
-        bmd.wait(0.05)
     end
+    if type(bmd.writestring) == "function" then
+        for _ = 1, 5 do
+            local ok = pcall(bmd.writestring, path, value)
+            if ok then
+                return true
+            end
+            bmd.wait(0.05)
+        end
+    end
+    return false
 end
 
 local function bridge_ack(id)
-    bridge_write("Global.AutoSubsBridge.Ack", id)
+    bridge_write_file(ACK_FILE, id)
 end
 
 local function bridge_respond(id, body_json)
@@ -2851,7 +3383,7 @@ local function bridge_respond(id, body_json)
     local safe = body_json:gsub("[\128-\255]", function(c)
         return string.format("\\u%04x", 0xE000 + c:byte())
     end)
-    bridge_write("Global.AutoSubsBridge.Response", id .. ":" .. AutoSubs_base64(safe))
+    bridge_write_file(RESPONSE_FILE, id .. ":" .. AutoSubs_base64(safe))
 end
 
 -- Claim a mailbox request so only one loop handles it. A raced takeover or
@@ -2875,10 +3407,362 @@ local function bridge_claim(req_id, instance_id)
     return ok2 and final == mine
 end
 
+-- Resolve keeps the macro data inside each existing timeline clip. That means
+-- refreshing the desktop app alone cannot repair a clip imported from an older
+-- caption-bin.drb: its Inspector callbacks can still run before the app sends
+-- the next request. Patch every existing AutoSubs clip when the bridge starts,
+-- before the user interacts with the Inspector.
+local CAPTION_COMP_RESOURCE_NAME = "AutoSubs Caption Template.comp"
+
+local function comp_template_version(comp)
+    if not comp or type(comp.GetData) ~= "function" then return nil end
+    local ok, value = pcall(comp.GetData, comp, "AutoSubs.TemplateVersion")
+    return ok and tostring(value or "") or nil
+end
+
+-- Identify a caption clip even when its private Fusion composition is still a
+-- plain Text+ tool. Older builds did not write AutoSubsTranscriptId until
+-- after styling, so the media-pool source name is the reliable fallback for
+-- clips created by AutoSubs. This remains conservative: ordinary Text+ clips
+-- with unrelated source names are not touched.
+local function autosubs_source_name(timelineItem)
+    if not timelineItem then return nil end
+
+    local okName, itemName = pcall(timelineItem.GetName, timelineItem)
+    if okName and caption_style.is_autosubs_template(itemName) then
+        return tostring(itemName)
+    end
+
+    if type(timelineItem.GetMediaPoolItem) ~= "function" then return nil end
+    local okMedia, mediaItem = pcall(timelineItem.GetMediaPoolItem, timelineItem)
+    if not okMedia or not mediaItem or type(mediaItem.GetClipProperty) ~= "function" then
+        return nil
+    end
+
+    local okProperties, properties = pcall(mediaItem.GetClipProperty, mediaItem)
+    if not okProperties or type(properties) ~= "table" then return nil end
+    local clipName = properties["Clip Name"] or properties["Name"]
+    if caption_style.is_autosubs_template(clipName) then
+        return tostring(clipName)
+    end
+    return nil
+end
+
+local function is_owned_autosubs_caption(timelineItem, comp, tool)
+    if tool then return true end
+
+    local template = comp and (caption_style.find_text_tool(comp))
+    if template and type(template.GetData) == "function" then
+        local tagOk, transcriptId = pcall(template.GetData, template, "AutoSubsTranscriptId")
+        if tagOk and transcriptId ~= nil and tostring(transcriptId) ~= "" then
+            return true
+        end
+    end
+
+    return autosubs_source_name(timelineItem) ~= nil
+end
+
+-- Upgrade an existing timeline item in place when the generated current macro
+-- composition is available. This is the missing bridge between editing the
+-- source macro and the clips that are already on the user's timeline: Resolve
+-- stores a private copy of the Fusion comp inside every clip.
+--
+-- replace_plain is intentionally opt-in. Resolve can import an old caption-bin
+-- item as an ordinary Text+ composition, which has no AutoSubs tool and no
+-- published AutoSubs controls in the Edit-page Inspector. The app's canonical
+-- caption path passes true because it knows the item came from the AutoSubs
+-- template. Other Resolve titles must never be replaced just because they are
+-- also Text+ clips.
+upgrade_caption_timeline_item = function(timelineItem, comp, templateName, replace_plain)
+    if not timelineItem or not comp then return comp, false end
+    if templateName and not caption_style.is_autosubs_template(templateName) then
+        return comp, false
+    end
+    local oldTool = caption_style.find_autosubs_tool(comp)
+    if oldTool then
+        local identityOk, restored, reason = pcall(caption_style.restore_title_identity, comp)
+        if not identityOk or not restored then
+            print("[AutoSubs] Title identity not restored: " .. tostring(reason or restored))
+        end
+    end
+    -- A stale version stamp is not the only way a Resolve import can lose the
+    -- controller. Some Resolve 21 media-pool imports retain the helper data
+    -- but omit the published Inspector inputs, so upgrade those compositions
+    -- even when their custom version data looks current.
+    local hasCurrentController = oldTool and caption_style.has_inspector_controls(oldTool)
+        and caption_style.has_edit_inspector_binding(comp)
+    if comp_template_version(comp) == CAPTION_TEMPLATE_VERSION and hasCurrentController then
+        return comp, false
+    end
+    if not oldTool and not replace_plain then
+        -- The active timeline may contain ordinary Fusion titles alongside
+        -- AutoSubs captions. Never replace those with the AutoSubs macro.
+        return comp, false
+    end
+    if not resources_path or type(bmd.fileexists) ~= "function" then
+        return comp, false
+    end
+
+    local compPath = join_path(resources_path, CAPTION_COMP_RESOURCE_NAME)
+    if not bmd.fileexists(compPath) or type(timelineItem.ImportFusionComp) ~= "function" then
+        return comp, false
+    end
+
+    local oldSettings = nil
+    local oldText = nil
+    local oldTiming = nil
+    local oldVisualStyle = caption_style.read_textplus_style(comp)
+    local oldTags = {}
+    if oldTool then
+        for _, key in ipairs({ "AutoSubsTranscriptId", "AutoSubsSegmentIndex", "AutoSubsSpeakerId" }) do
+            local tagOk, value = pcall(oldTool.GetData, oldTool, key)
+            if tagOk then oldTags[key] = value end
+        end
+        local readOk, settings = pcall(caption_style.read, oldTool)
+        if readOk and type(settings) == "table" then oldSettings = settings end
+        local timingOk, timing = pcall(oldTool.GetData, oldTool, "WordTiming")
+        if timingOk then oldTiming = timing end
+        local textOk, text = pcall(oldTool.GetData, oldTool, "AutoSubs.FullCaptionText")
+        if textOk then oldText = text end
+    end
+    if not oldText then
+        local oldTemplate = caption_style.find_text_tool(comp)
+        if oldTemplate then
+            local textOk, text = pcall(oldTemplate.GetInput, oldTemplate, "Text")
+            if textOk then oldText = text end
+        end
+    end
+
+    local oldNames = timelineItem:GetFusionCompNameList() or {}
+    local importedOk, imported = pcall(timelineItem.ImportFusionComp, timelineItem, compPath)
+    if not importedOk or not imported then
+        print("[AutoSubs] Current caption comp import failed: " .. tostring(imported))
+        return comp, false
+    end
+
+    local importedName = nil
+    if type(imported.GetAttrs) == "function" then
+        local attrsOk, attrs = pcall(imported.GetAttrs, imported)
+        if attrsOk and type(attrs) == "table" then importedName = attrs.COMPS_Name end
+    end
+    if not importedName then
+        local currentNames = timelineItem:GetFusionCompNameList() or {}
+        for _, currentName in ipairs(currentNames) do
+            local wasOld = false
+            for _, oldName in ipairs(oldNames) do
+                if currentName == oldName then wasOld = true; break end
+            end
+            if not wasOld then importedName = currentName; break end
+        end
+    end
+
+    local newTool = caption_style.find_autosubs_tool(imported)
+    if not newTool or not caption_style.has_edit_inspector_binding(imported)
+        or not caption_style.has_inspector_controls(newTool) then
+        print("[AutoSubs] Imported caption is missing its Inspector binding; keeping the old comp")
+        return comp, false
+    end
+
+    -- The generated composition now includes this connection, but connect it
+    -- defensively as well. Resolve 21 can import the composition with a blank
+    -- MediaOut1 when the source was created from a media-pool bin or an older
+    -- updater, which leaves the timeline clip showing "No frame available for
+    -- MediaOut1" even though the macro itself is present.
+    local mediaOut = imported:FindTool("MediaOut1")
+    if mediaOut and type(mediaOut.ConnectInput) == "function" then
+        local connected, connectErr = pcall(mediaOut.ConnectInput, mediaOut, "Input", newTool)
+        if not connected then
+            print("[AutoSubs] Could not connect imported caption to MediaOut1: " .. tostring(connectErr))
+        end
+    end
+
+    pcall(caption_style.restore_title_identity, imported)
+    pcall(caption_style.restore_inspector_visibility, newTool)
+    pcall(imported.SetData, imported, "AutoSubs.TemplateVersion", CAPTION_TEMPLATE_VERSION)
+    pcall(newTool.SetData, newTool, "AutoSubs.TemplateVersion", CAPTION_TEMPLATE_VERSION)
+
+    if importedName and type(timelineItem.DeleteFusionCompByName) == "function" then
+        for _, oldName in ipairs(oldNames) do
+            if oldName ~= importedName then
+                pcall(timelineItem.DeleteFusionCompByName, timelineItem, oldName)
+            end
+        end
+    end
+
+    local newTemplate = caption_style.find_text_tool(imported)
+    if oldText and newTemplate then
+        newTool:SetData("AutoSubs.FullCaptionText", oldText)
+        pcall(newTemplate.SetInput, newTemplate, "Text", oldText)
+    end
+    if oldTiming then newTool:SetData("WordTiming", oldTiming) end
+    if oldSettings then pcall(caption_style.write, imported, newTool, oldSettings) end
+    if oldVisualStyle then caption_style.write_textplus_style(imported, oldVisualStyle) end
+    for key, value in pairs(oldTags) do newTool:SetData(key, value) end
+    if oldTiming then pcall(caption_style.apply_word_timing, imported, newTool) end
+    pcall(caption_style.apply_literal_word_text, imported, newTool)
+    print("[AutoSubs] Upgraded caption clip to template " .. CAPTION_TEMPLATE_VERSION)
+    return imported, true
+end
+
+local function patch_existing_caption_clips()
+    local stats = {
+        timeline = false,
+        tracks = 0,
+        items = 0,
+        autosubs = 0,
+        candidates = 0,
+        patched = 0,
+        upgraded = 0,
+        upgradeFailed = 0,
+        errors = 0,
+        legacySlider = 0,
+        matchAll = 0,
+        matchCurrent = 0,
+        mediaOutFixed = 0,
+        inspectorBound = 0,
+    }
+    local currentProject = projectManager:GetCurrentProject()
+    if not currentProject then return stats end
+    local timeline = currentProject:GetCurrentTimeline()
+    if not timeline then return stats end
+    stats.timeline = true
+
+    local trackCount = tonumber(timeline:GetTrackCount("video")) or 0
+    stats.tracks = trackCount
+    for trackIndex = 1, trackCount do
+        local items = timeline:GetItemListInTrack("video", trackIndex) or {}
+        for _, timelineItem in ipairs(items) do
+            stats.items = stats.items + 1
+            local itemOk, itemErr = pcall(function()
+                local compCount = tonumber(timelineItem:GetFusionCompCount()) or 0
+                if compCount < 1 then return end
+                local comp = timelineItem:GetFusionCompByIndex(1)
+                if not comp then return end
+                local tool = caption_style.find_autosubs_tool(comp)
+                local owned = is_owned_autosubs_caption(timelineItem, comp, tool)
+                if not owned then return end
+
+                -- Use the same upgrade path for stale AutoSubs macros and for
+                -- tagged plain Text+ clips produced by an older caption-bin.
+                -- Untagged Text+ titles are ordinary Resolve content and are
+                -- deliberately left alone. The import is performed once per
+                -- stale/owned clip, then the compatibility patch below handles
+                -- the current tool in place on later bridge starts.
+                local needsUpgrade = tool == nil
+                    or comp_template_version(comp) ~= CAPTION_TEMPLATE_VERSION
+                    or not caption_style.has_inspector_controls(tool)
+                    or not caption_style.has_edit_inspector_binding(comp)
+                if needsUpgrade then
+                    stats.candidates = stats.candidates + 1
+                    local upgradedComp, upgraded = upgrade_caption_timeline_item(
+                        timelineItem, comp, ANIMATED_CAPTION_DISPLAY_NAME, tool == nil
+                    )
+                    if upgraded then
+                        comp = upgradedComp
+                        tool = caption_style.find_autosubs_tool(comp)
+                        stats.upgraded = stats.upgraded + 1
+                    else
+                        stats.upgradeFailed = stats.upgradeFailed + 1
+                    end
+                end
+                if not tool then return end
+                stats.autosubs = stats.autosubs + 1
+                if caption_style.has_edit_inspector_binding(comp) then
+                    stats.inspectorBound = stats.inspectorBound + 1
+                end
+
+                -- Repair clips imported from the first broken version of the
+                -- generated composition. They had MediaOut1, but no Input
+                -- connection, which Resolve reports as "No frame available
+                -- for MediaOut1". This is safe to run repeatedly.
+                local mediaOut = comp:FindTool("MediaOut1")
+                local outputConnected = false
+                if mediaOut and mediaOut.Input and type(mediaOut.Input.GetConnectedOutput) == "function" then
+                    local outputOk, output = pcall(mediaOut.Input.GetConnectedOutput, mediaOut.Input)
+                    outputConnected = outputOk and output ~= nil
+                end
+                if mediaOut and type(mediaOut.ConnectInput) == "function" and not outputConnected then
+                    local connected = pcall(mediaOut.ConnectInput, mediaOut, "Input", tool)
+                    if connected then
+                        stats.mediaOutFixed = stats.mediaOutFixed + 1
+                        print("[AutoSubs] Repaired MediaOut1 connection on existing caption")
+                    end
+                end
+                if tool.WordsPerPop then stats.legacySlider = stats.legacySlider + 1 end
+                if tool.MatchStyleAll then stats.matchAll = stats.matchAll + 1 end
+                if tool.MatchStyleCurrent then stats.matchCurrent = stats.matchCurrent + 1 end
+
+                local before = {
+                    ToggleHighlight = type(tool:GetData("ToggleHighlight")),
+                    SetAnimations = type(tool:GetData("SetAnimations")),
+                    ApplyWordTiming = type(tool:GetData("ApplyWordTiming")),
+                    UpdateHighlight = type(tool:GetData("UpdateHighlight")),
+                }
+                local changed = caption_style.patch_word_pop(tool)
+                local after = {
+                    ToggleHighlight = type(tool:GetData("ToggleHighlight")),
+                    SetAnimations = type(tool:GetData("SetAnimations")),
+                    ApplyWordTiming = type(tool:GetData("ApplyWordTiming")),
+                    UpdateHighlight = type(tool:GetData("UpdateHighlight")),
+                }
+
+                if changed or before.ToggleHighlight ~= after.ToggleHighlight
+                    or before.SetAnimations ~= after.SetAnimations
+                    or before.ApplyWordTiming ~= after.ApplyWordTiming
+                    or before.UpdateHighlight ~= after.UpdateHighlight then
+                    stats.patched = stats.patched + 1
+                end
+
+                if not tool:GetData("AutoSubs.PatchReported") then
+                    print(string.format(
+                        "[AutoSubs] Existing clip patched: ToggleHighlight=%s SetAnimations=%s ApplyWordTiming=%s UpdateHighlight=%s",
+                        after.ToggleHighlight, after.SetAnimations,
+                        after.ApplyWordTiming, after.UpdateHighlight
+                    ))
+                    tool:SetData("AutoSubs.PatchReported", true)
+                end
+            end)
+            if not itemOk then
+                stats.errors = stats.errors + 1
+                print("[AutoSubs] Existing caption item patch failed: " .. tostring(itemErr))
+            end
+        end
+    end
+    print(string.format(
+        "[AutoSubs] Startup clip patch scan: timeline=%s tracks=%d items=%d candidates=%d autosubs=%d upgraded=%d upgradeFailed=%d patched=%d errors=%d legacySlider=%d matchAll=%d matchCurrent=%d",
+        tostring(stats.timeline), stats.tracks, stats.items, stats.autosubs,
+        stats.candidates, stats.upgraded, stats.upgradeFailed, stats.patched, stats.errors,
+        stats.legacySlider, stats.matchAll, stats.matchCurrent
+    ))
+    return stats
+end
+
+local function record_caption_patch_status()
+    local patchOk, patchResult = pcall(patch_existing_caption_clips)
+    if not patchOk then
+        local status = "resolve:caption-patch-failed " .. tostring(patchResult)
+        print("[AutoSubs] Existing caption clip patch failed: " .. tostring(patchResult))
+        bridge_write_file(HANDSHAKE_STATUS_FILE, status)
+        bridge_write_file(PATCH_STATUS_FILE, status)
+        return false
+    end
+    if type(patchResult) ~= "table" then return false end
+    local status = string.format(
+        "resolve:caption-patch timeline=%s tracks=%d items=%d candidates=%d autosubs=%d upgraded=%d upgradeFailed=%d patched=%d mediaOutFixed=%d errors=%d legacySlider=%d matchAll=%d matchCurrent=%d inspectorBound=%d",
+        tostring(patchResult.timeline), patchResult.tracks, patchResult.items,
+        patchResult.candidates, patchResult.autosubs, patchResult.upgraded, patchResult.upgradeFailed,
+        patchResult.patched, patchResult.mediaOutFixed or 0, patchResult.errors,
+        patchResult.legacySlider, patchResult.matchAll, patchResult.matchCurrent, patchResult.inspectorBound
+    )
+    bridge_write_file(HANDSHAKE_STATUS_FILE, status)
+    bridge_write_file(PATCH_STATUS_FILE, status)
+    return true
+end
+
 function StartServer()
     -- File-mailbox loop: the desktop app drops request.lua in the shared
     -- mailbox directory; we ack it, run the handler, and write the response
-    -- into Fusion.prefs (see resolve_bridge.rs for the other side).
+    -- into response.txt (see resolve_bridge.rs for the other side).
     local quitServer = false
     local shouldReload = false
     -- Last handled request id lives in the AUTOSUBS_LAST_REQUEST_ID global
@@ -2890,6 +3774,7 @@ function StartServer()
     -- Request claims name this incarnation so a duplicate can't re-run them.
     local stop_snapshot = ""
     local last_probe = ""
+    local patch_after_handshake = true
     if fusion then
         local ok, s = pcall(fusion.GetPrefs, fusion, "Global.AutoSubsBridge.Stop")
         if ok and type(s) == "string" then
@@ -2910,7 +3795,7 @@ function StartServer()
     if fusion then
         local ok, owner = pcall(fusion.GetPrefs, fusion, "Global.AutoSubsBridge.Owner")
         if ok and type(owner) == "string" and owner ~= "" and owner ~= instance_id then
-            return
+            return false, "Another bridge owns this Resolve session; this launch did not start"
         end
     end
 
@@ -2946,8 +3831,22 @@ function StartServer()
         end
 
         if bmd.fileexists(REQUEST_FILE) then
-            -- nil on a half-written/garbage file: just retry next tick
-            local chunk = loadfile(REQUEST_FILE)
+            -- Resolve may not have exposed the active timeline at script
+            -- startup. Run the migration again on the first real app request,
+            -- after the mailbox handshake proves the bridge is live.
+            if patch_after_handshake then
+                patch_after_handshake = false
+                record_caption_patch_status()
+            end
+            bridge_write_file(HANDSHAKE_STATUS_FILE, "resolve:request-file-seen")
+            -- nil on a half-written/garbage file: just retry next tick.
+            local read_ok, chunk = pcall(load_lua_file, REQUEST_FILE)
+            if not read_ok then
+                chunk = nil
+            end
+            if not chunk then
+                bridge_write_file(HANDSHAKE_STATUS_FILE, "resolve:request-read-or-compile-failed")
+            end
             local ok, req = false, nil
             if chunk then
                 ok, req = pcall(chunk)
@@ -3027,7 +3926,13 @@ function StartServer()
                                 tostring(data and data.func or "<unknown>") .. "): " .. errMsg)
                         end
 
+                        if last_caption_placement then
+                            bridge_write_file(PLACEMENT_STATUS_FILE, last_caption_placement)
+                            last_caption_placement = nil
+                        end
                         bridge_respond(req.id, body)
+                        bridge_write_file(HANDSHAKE_STATUS_FILE,
+                            "resolve:response-written id=" .. tostring(req.id))
                     end
                     -- A lost claim means a racing loop owns the request and
                     -- will respond; the id is already marked handled either
@@ -3081,7 +3986,20 @@ function StartServer()
             AutoSubs_loaded[name] = nil
         end
 
-        local new_core_chunk, load_err = loadfile(new_core_path)
+        local new_core_chunk, load_err
+        local embedded_sources = rawget(_G, "AUTOSUBS_MODULE_SOURCES")
+        if embedded_sources and type(embedded_sources["autosubs_core"]) == "string" then
+            new_core_chunk, load_err = loadstring(embedded_sources["autosubs_core"], "@" .. new_core_path)
+        elseif type(load_lua_file) == "function" then
+            local read_ok, chunk_or_nil, err_or_nil = pcall(load_lua_file, new_core_path)
+            if read_ok then
+                new_core_chunk, load_err = chunk_or_nil, err_or_nil
+            else
+                load_err = chunk_or_nil
+            end
+        else
+            load_err = "Resolve Lua sandbox provides neither embedded source nor AutoSubs_loadfile"
+        end
         if not new_core_chunk then
             print("[AutoSubs Server] Failed to load new autosubs_core.lua:", load_err)
             print("[AutoSubs Server] Restarting previous server...")
@@ -3118,10 +4036,20 @@ local AutoSubs = {
         main_app = executable_path
         resources_path = resources_folder
         REQUEST_FILE = join_path(AUTOSUBS_MAILBOX, "request.lua")
+        ACK_FILE = join_path(AUTOSUBS_MAILBOX, "ack.txt")
+        RESPONSE_FILE = join_path(AUTOSUBS_MAILBOX, "response.txt")
+        HANDSHAKE_STATUS_FILE = join_path(AUTOSUBS_MAILBOX, "handshake-status.txt")
+        PATCH_STATUS_FILE = join_path(AUTOSUBS_MAILBOX, "caption-patch-status.txt")
+        PLACEMENT_STATUS_FILE = join_path(AUTOSUBS_MAILBOX, "caption-placement-status.txt")
+        REPLY_FILES = {
+            Ack = ACK_FILE,
+            Response = RESPONSE_FILE,
+        }
 
         json = AutoSubs_require("dkjson")
         timecode = AutoSubs_require("timecode")
         font_fallback = AutoSubs_require("font_fallback")
+        record_caption_patch_status()
         return StartServer()
     end
 }

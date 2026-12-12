@@ -7,12 +7,13 @@
 //! server on port 56002 can no longer exist. Instead we use a file mailbox
 //! that works on every edition and platform:
 //!
-//! * Rust -> Lua: we atomically write `request.lua` (a `return {...}` chunk
-//!   carrying an id and a JSON body) into a shared mailbox directory. The Lua
-//!   loop picks it up with `loadfile`.
-//! * Lua -> Rust: the Lua side calls `fusion:SetPrefs` + `SavePrefs()`, which
-//!   writes `Fusion.prefs` to disk immediately. We poll that file for an
-//!   `Ack = "<id>"` (request picked up) and `Response = "<id>:<base64 json>"`.
+//! * Rust -> Lua: we atomically write `request.lua` (containing a Lua
+//!   `return {...}` chunk carrying an id and a JSON body) into a shared mailbox
+//!   directory. Resolve 21.1.2+ reads it through Fusion:OpenFile().
+//! * Lua -> Rust: the Lua side writes `ack.txt` and `response.txt` with
+//!   `Fusion:OpenFile(...):WriteLine()`. Resolve 21 Free exposes this file API
+//!   but no `Fusion:SavePrefs()`, so Fusion preferences are only used for
+//!   in-memory coordination inside Resolve.
 //!
 //! The mailbox directory is `<data_local_dir>/com.autosubs/resolve-bridge`
 //! (LOCALAPPDATA on Windows, ~/Library/Application Support on macOS,
@@ -345,6 +346,22 @@ fn delete_request_file(path: &std::path::Path) {
     }
 }
 
+fn delete_mailbox_file(dir: &std::path::Path, name: &str) {
+    let path = dir.join(name);
+    for _ in 0..5 {
+        if fs::remove_file(&path).is_ok() || !path.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Leave the latest bridge phase on disk so a failed handshake can be
+/// diagnosed after the request/response files have been cleaned up.
+fn write_handshake_status(dir: &std::path::Path, status: &str) {
+    let _ = fs::write(dir.join("handshake-status.txt"), status);
+}
+
 /// Sends an arbitrary JSON payload to the Resolve Lua server and returns the
 /// raw response body. Used internally for version probes and hot-reload
 /// requests; the command below is the public frontend-facing entry point.
@@ -358,8 +375,18 @@ pub async fn send_resolve_payload(
     fs::create_dir_all(&dir)
         .map_err(|e| format!("could not create mailbox directory {}: {}", dir.display(), e))?;
     let request_path = dir.join("request.lua");
+    let func = payload
+        .get("func")
+        .and_then(|v| v.as_str())
+        .unwrap_or("unknown");
+    write_handshake_status(
+        &dir,
+        &format!("app:starting func={} request={}", func, request_path.display()),
+    );
     // Drop any stale request left over from a previous app run.
     delete_request_file(&request_path);
+    delete_mailbox_file(&dir, "ack.txt");
+    delete_mailbox_file(&dir, "response.txt");
 
     attach_subtitle_data(&mut payload)?;
 
@@ -374,9 +401,15 @@ pub async fn send_resolve_payload(
         .map_err(|e| format!("could not write mailbox request: {}", e))?;
     fs::rename(&tmp_path, &request_path)
         .map_err(|e| format!("could not publish mailbox request: {}", e))?;
+    write_handshake_status(
+        &dir,
+        &format!("app:request-written id={} file={}", id, request_path.display()),
+    );
 
-    let result = wait_for_response(&id, timeout).await;
+    let result = wait_for_response(&dir, &id, timeout).await;
     delete_request_file(&request_path);
+    delete_mailbox_file(&dir, "ack.txt");
+    delete_mailbox_file(&dir, "response.txt");
     result
 }
 
@@ -387,49 +420,38 @@ pub fn clear_stale_request() {
     if let Ok(dir) = mailbox_dir() {
         let _ = fs::remove_file(dir.join("request.lua"));
         let _ = fs::remove_file(dir.join("request.lua.tmp"));
+        // Remove the temporary compatibility names from the previous build.
+        let _ = fs::remove_file(dir.join("request.txt"));
+        let _ = fs::remove_file(dir.join("request.txt.tmp"));
+        let _ = fs::remove_file(dir.join("ack.txt"));
+        let _ = fs::remove_file(dir.join("response.txt"));
     }
 }
 
-async fn wait_for_response(id: &str, timeout: Duration) -> Result<String, String> {
-    let prefs_path = fusion_prefs_path().ok_or_else(|| RESOLVE_OFFLINE_MESSAGE.to_string())?;
-
+async fn wait_for_response(dir: &std::path::Path, id: &str, timeout: Duration) -> Result<String, String> {
+    let ack_path = dir.join("ack.txt");
+    let response_path = dir.join("response.txt");
     let deadline = Instant::now() + timeout;
-    let busy_cap = Instant::now() + MAX_BUSY_WAIT;
     let mut ack_deadline = Instant::now() + ACK_TIMEOUT;
     let mut acked = false;
 
     loop {
-        // Read bytes, not a UTF-8 string: Resolve writes prefs in the user's
-        // ANSI code page on Windows, so a non-ASCII profile path makes the
-        // file invalid UTF-8 and a strict read would report a healthy bridge
-        // as offline forever. Every key and value we parse is ASCII.
-        if let Ok(bytes) = fs::read(&prefs_path) {
-            let text = String::from_utf8_lossy(&bytes);
-            if let Some(value) = pref_value(&text, "Response") {
-                if let Some(result) = decode_response(value, id) {
-                    return result;
-                }
+        if let Ok(value) = fs::read_to_string(&response_path) {
+            if let Some(result) = decode_response(value.trim(), id) {
+                write_handshake_status(dir, &format!("app:response-received id={}", id));
+                return result;
             }
-            if !acked {
-                if let Some(ack) = pref_value(&text, "Ack") {
-                    if ack == id {
-                        acked = true;
-                    }
-                }
-                // An ack for a different request with no response yet means
-                // the loop is busy inside a handler, not dead — our request
-                // is next in line. Keep waiting instead of reporting a false
-                // disconnect, but never past busy_cap: the same evidence is
-                // left behind when the bridge dies mid-handler, so an
-                // unbounded extension would mask a dead bridge too.
-                if request_in_flight(&text, id) {
-                    ack_deadline = (Instant::now() + BUSY_HOLD).min(busy_cap);
-                }
+        }
+        if !acked {
+            if fs::read_to_string(&ack_path).map(|v| v.trim() == id).unwrap_or(false) {
+                acked = true;
+                write_handshake_status(dir, &format!("app:ack-received id={}", id));
             }
         }
 
         let now = Instant::now();
         if now >= deadline {
+            write_handshake_status(dir, &format!("app:timeout id={} acked={}", id, acked));
             return Err(format!(
                 "DaVinci Resolve did not respond within {} seconds. \
                  It may be busy or unresponsive — try again, or restart the \
@@ -438,6 +460,7 @@ async fn wait_for_response(id: &str, timeout: Duration) -> Result<String, String
             ));
         }
         if !acked && now >= ack_deadline {
+            write_handshake_status(dir, &format!("app:ack-timeout id={}", id));
             return Err(RESOLVE_OFFLINE_MESSAGE.to_string());
         }
         tokio::time::sleep(POLL_INTERVAL).await;

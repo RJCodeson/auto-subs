@@ -20,6 +20,16 @@ function M.get_resolve()
     if r == nil and type(global("Resolve")) == "function" then
         r = Resolve()
     end
+    -- Resolve 21 Free does not consistently inject lowercase `resolve` into
+    -- Workspace > Scripts. The documented scripting entry point remains
+    -- available through bmd.scriptapp, so use it as the final fallback.
+    if r == nil then
+        local host = global("bmd")
+        if host and type(host.scriptapp) == "function" then
+            local ok, value = pcall(host.scriptapp, "Resolve")
+            if ok then r = value end
+        end
+    end
     return r
 end
 
@@ -52,6 +62,14 @@ function M.get_fusion()
 
     if fu == nil and type(global("Fusion")) == "function" then
         fu = Fusion()
+    end
+
+    if fu == nil then
+        local host = global("bmd")
+        if host and type(host.scriptapp) == "function" then
+            local ok, value = pcall(host.scriptapp, "Fusion")
+            if ok then fu = value end
+        end
     end
 
     cached_fusion = fu

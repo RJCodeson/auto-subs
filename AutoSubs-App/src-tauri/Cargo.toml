@@ -13,9 +13,6 @@ description = "Transcribe and diarize audio files"
 authors = ["Tom Moroney"]
 edition = "2024"
 
-[env]
-WHISPER_NO_VULKAN = "1"
-
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
@@ -96,3 +93,8 @@ mac-aarch = ["transcription-engine/mac-aarch"]
 mac-x86_64 = ["transcription-engine/mac-x86_64"]
 windows = ["transcription-engine/windows"]
 linux = ["transcription-engine/linux"]
+
+[patch.crates-io]
+# transcribe-rs enables ort's default copy-dylibs feature. The balanced CPU
+# build keeps its ONNX models but does not need DirectML/Vulkan helper DLLs.
+transcribe-rs = { path = "../vendor/transcribe-rs" }

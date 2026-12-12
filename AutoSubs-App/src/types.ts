@@ -41,6 +41,8 @@ export interface Word {
     end: number;
     line_number: number;
     probability?: number;
+    /** Persisted manual emphasis used by animated Resolve caption presets. */
+    emphasized?: boolean;
 }
 export type AdobeIntegration = 'premiere' | 'aftereffects';
 export interface Subtitle {
@@ -310,5 +312,6 @@ export interface BackendSegment {
         start: number,
         end: number,
         probability?: number,
+        emphasized?: boolean,
     }>,
 }

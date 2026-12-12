@@ -13,6 +13,13 @@ import { useShallow } from "zustand/react/shallow";
 import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import { OutputSheet } from "@/components/captions/output-sheet";
 import { FusionPresetEditor } from "@/components/captions/fusion-preset-editor";
 import { useCaptionPresets } from "@/components/captions/use-caption-presets";
@@ -20,6 +27,8 @@ import { useResolveTemplates } from "@/components/captions/use-resolve-templates
 import {
   applyStylesToTimeline,
   checkTrackConflicts,
+  type CaptionStyleScope,
+  type CaptionStyleSource,
   type ConflictInfo,
 } from "@/api/resolve-api";
 import { useIntegration } from "@/contexts/IntegrationContext";
@@ -133,6 +142,9 @@ export function OutputPanel({
   >(null);
   const [conflictInfo, setConflictInfo] = React.useState<ConflictInfo | null>(null);
   const [isApplyingStyles, setIsApplyingStyles] = React.useState(false);
+  const [captionStyleScope, setCaptionStyleScope] = React.useState<CaptionStyleScope>("all");
+  const [captionStyleSource, setCaptionStyleSource] =
+    React.useState<CaptionStyleSource>("current");
 
   // Tear the sheet down only after its exit animation has run. `expanded`
   // stays true throughout, which is what keeps the transcript from popping in
@@ -259,6 +271,8 @@ export function OutputPanel({
         currentSubtitleDocumentFilename,
         undefined,
         presetSettings,
+        captionStyleScope,
+        captionStyleSource,
       );
 
       if (result.matched === 0) {
@@ -275,7 +289,9 @@ export function OutputPanel({
       }
     } catch (err) {
       console.error("Failed to update timeline styles:", err);
-      toast.error(t("captions.batchStyle.failed"));
+      toast.error(t("captions.batchStyle.failed"), {
+        description: err instanceof Error ? err.message : String(err),
+      });
     } finally {
       setIsApplyingStyles(false);
     }
@@ -395,24 +411,63 @@ export function OutputPanel({
 
           <div className="flex flex-wrap justify-end gap-2 p-3">
             {editorConnected && isResolve && expanded && !closing && (
-              <Button
-                type="button"
-                variant="outline"
-                className="min-w-44 flex-[1_1_11rem]"
-                disabled={
-                  isApplyingStyles || !hasSubtitles || !currentSubtitleDocumentFilename
-                }
-                onClick={handleApplyStyles}
-              >
-                {isApplyingStyles ? (
-                  <Loader className="size-4 animate-spin will-change-transform" />
-                ) : (
-                  <RefreshCw className="size-4" />
-                )}
-                {isApplyingStyles
-                  ? t("captions.batchStyle.updating")
-                  : t("captions.batchStyle.applyAll")}
-              </Button>
+              <div className="flex min-w-0 flex-[1_1_22rem] gap-2">
+                <Select
+                  value={captionStyleSource}
+                  onValueChange={(value: CaptionStyleSource) => setCaptionStyleSource(value)}
+                  disabled={isApplyingStyles || !hasSubtitles || !currentSubtitleDocumentFilename}
+                >
+                  <SelectTrigger className="min-w-0 flex-1 bg-background">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    <SelectItem value="current">
+                      {t("captions.batchStyle.sourceCurrent")}
+                    </SelectItem>
+                    <SelectItem value="preset">
+                      {t("captions.batchStyle.sourcePreset")}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+                <Select
+                  value={captionStyleScope}
+                  onValueChange={(value: CaptionStyleScope) => setCaptionStyleScope(value)}
+                  disabled={isApplyingStyles || !hasSubtitles || !currentSubtitleDocumentFilename}
+                >
+                  <SelectTrigger className="min-w-0 flex-1 bg-background">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent align="end">
+                    <SelectItem value="all">
+                      {t("captions.batchStyle.scopeAll")}
+                    </SelectItem>
+                    <SelectItem value="current">
+                      {t("captions.batchStyle.scopeCurrent")}
+                    </SelectItem>
+                    <SelectItem value="track">
+                      {t("captions.batchStyle.scopeTrack")}
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="min-w-40"
+                  disabled={
+                    isApplyingStyles || !hasSubtitles || !currentSubtitleDocumentFilename
+                  }
+                  onClick={handleApplyStyles}
+                >
+                  {isApplyingStyles ? (
+                    <Loader className="size-4 animate-spin will-change-transform" />
+                  ) : (
+                    <RefreshCw className="size-4" />
+                  )}
+                  {isApplyingStyles
+                    ? t("captions.batchStyle.updating")
+                    : t("captions.batchStyle.apply")}
+                </Button>
+              </div>
             )}
             {/* Send and export are one unit: the wrap boundary falls before
                 this group, so the export icon can never end up alone on its

@@ -11,11 +11,32 @@
     7. Delete the original caption bin and leave the updated bin in place
 ]]
 
-local resolve = Resolve()
-local fu = Fusion()
+-- Workspace scripts and the Resolve Console do not expose the same globals.
+-- Prefer the object injected into Workspace scripts, then fall back to the
+-- documented factory.
+local resolve = rawget(_G, "resolve")
+if not resolve and type(Resolve) == "function" then
+    local ok, value = pcall(Resolve)
+    if ok then resolve = value end
+end
+if not resolve and bmd and type(bmd.scriptapp) == "function" then
+    local ok, value = pcall(bmd.scriptapp, "Resolve")
+    if ok then resolve = value end
+end
+
+if not resolve then
+    error("Could not access the Resolve API. Run this from Workspace > Scripts, not the Console.")
+end
+
 local projectManager = resolve:GetProjectManager()
 local project = projectManager:GetCurrentProject()
+if not project then
+    error("No active Resolve project. Open a project, then run the updater again.")
+end
 local timeline = project:GetCurrentTimeline()
+if not timeline then
+    error("No active timeline. Open a timeline, then run the updater again.")
+end
 local mediaPool = project:GetMediaPool()
 
 ------------------------------------------------------------------------
@@ -32,15 +53,21 @@ if REPO_PATH == "__AUTOSUBS_REPO_PATH__" then
     )
 end
 
+-- Resolve 21 Free cannot read arbitrary repository files from Workspace Lua.
+-- setup-resolve-dev.js embeds the current template version here and writes the
+-- current macro as a .comp file for TimelineItem:ImportFusionComp.
+local TEMPLATE_VERSION = __AUTOSUBS_TEMPLATE_VERSION__
+
 local ANIMATED_CAPTION = "AutoSubs Caption"
 local AUTOSUBS_BIN = "AutoSubs"
 local BASIC_TEMPLATE = "Basic Template"
-local TEMPLATE_VERSION = os.date("%Y-%m-%d")
 local VERSIONED_CAPTION = ANIMATED_CAPTION .. " " .. TEMPLATE_VERSION
 local VERSION_DATA_KEY = "AutoSubs.TemplateVersion"
-local TOKEN_DATA_KEY = "AutoSubs.UpdateToken"
 
-local sep = package.config:sub(1, 1) -- '\\' on Windows, '/' elsewhere
+-- Resolve 21's Workspace-script sandbox removes `package`, `ffi`, `io` and
+-- `loadfile`. Use the host APIs that remain available instead of assuming the
+-- older full Lua runtime is present.
+local sep = (os.getenv("WINDIR") ~= nil) and "\\" or "/"
 local function join_path(dir, ...)
     local parts = { ... }
     local path = dir
@@ -56,34 +83,26 @@ end
 
 local PATHS = {
     captionBin = join_path(REPO_PATH, "AutoSubs-App", "src-tauri", "resources", "caption-bin.drb"),
-    macro = join_path(REPO_PATH, "Resolve-Integration", "autosubs-macro.setting"),
-    versionModule = join_path(REPO_PATH, "AutoSubs-App", "src-tauri", "resources", "modules", "caption_template_version.lua"),
+    macroComp = [[__AUTOSUBS_MACRO_COMP_PATH__]],
 }
 
 ------------------------------------------------------------------------
 -- Helpers
 ------------------------------------------------------------------------
 
-if ffi.os == "Windows" then
-    ffi.cdef [[
-        void Sleep(unsigned int ms);
-    ]]
-else
-    ffi.cdef [[
-        struct timespec { long tv_sec; long tv_nsec; };
-        int nanosleep(const struct timespec *req, struct timespec *rem);
-    ]]
+local function sleep(seconds)
+    bmd.wait(seconds)
 end
 
-local function sleep(seconds)
-    if ffi.os == "Windows" then
-        ffi.C.Sleep(seconds * 1000)
-    else
-        local ts = ffi.new("struct timespec")
-        ts.tv_sec = math.floor(seconds)
-        ts.tv_nsec = (seconds - math.floor(seconds)) * 1e9
-        ffi.C.nanosleep(ts, nil)
+-- Resolve 21's Workspace Lua keeps os.rename but may omit os.remove. Cleanup
+-- must therefore be best-effort; leaving an old temporary/backup artifact is
+-- safer than aborting after the new bin has already been exported.
+local function safe_remove(path)
+    if type(os.remove) == "function" then
+        local ok = pcall(os.remove, path)
+        return ok
     end
+    return true
 end
 
 local function is_caption_template(clipName)
@@ -91,13 +110,37 @@ local function is_caption_template(clipName)
         or clipName:sub(1, #ANIMATED_CAPTION + 1) == ANIMATED_CAPTION .. " "
 end
 
-local function find_root_subfolder(name)
+-- A failed update can leave a second root-level AutoSubs bin behind after the
+-- Basic Template was moved into it. Prefer the matching bin that still owns
+-- the Basic Template instead of whichever duplicate Resolve returns first.
+local function find_root_subfolder_with_clip(folderName, clipName)
+    local firstMatch = nil
     for _, folder in ipairs(mediaPool:GetRootFolder():GetSubFolderList()) do
-        if folder:GetName() == name then
-            return folder
+        if folder:GetName() == folderName then
+            firstMatch = firstMatch or folder
+            for _, clip in ipairs(folder:GetClipList()) do
+                if clip:GetClipProperty()["Clip Name"] == clipName then
+                    return folder
+                end
+            end
         end
     end
-    return nil
+    return firstMatch
+end
+
+local function find_root_subfolder_with_caption_template(folderName)
+    local firstMatch = nil
+    for _, folder in ipairs(mediaPool:GetRootFolder():GetSubFolderList()) do
+        if folder:GetName() == folderName then
+            firstMatch = firstMatch or folder
+            for _, clip in ipairs(folder:GetClipList()) do
+                if is_caption_template(clip:GetClipProperty()["Clip Name"]) then
+                    return folder
+                end
+            end
+        end
+    end
+    return firstMatch
 end
 
 local function find_caption_template(folder)
@@ -116,6 +159,72 @@ local function find_clip_by_name(folder, name)
         end
     end
     return nil
+end
+
+local function find_autosubs_tool(comp)
+    local controller = comp:FindTool("Template")
+    if controller then
+        local ok, keys = pcall(controller.GetData, controller, "InputKeys")
+        if ok and type(keys) == "table" then return controller, "Template" end
+    end
+    -- Fusion may rename a pasted macro to AutoSubs1/AutoSubs2 even after the
+    -- previous tool was deleted. Accept Resolve's generated suffixes.
+    for index = 0, 32 do
+        local name = index == 0 and "AutoSubs" or ("AutoSubs" .. index)
+        local tool = comp:FindTool(name)
+        if tool then
+            return tool, name
+        end
+    end
+    -- Resolve can also discard the pasted display name. The root tool is still
+    -- a MacroOperator, so use Fusion's type lookup as the final fallback.
+    if type(comp.FindToolByID) == "function" then
+        local tool = comp:FindToolByID("MacroOperator")
+        if tool then
+            return tool, "MacroOperator"
+        end
+    end
+    -- Resolve 21 can omit both the pasted name and the MacroOperator ID from
+    -- FindTool lookups. The AutoSubs macro carries a unique InputKeys data
+    -- blob, so inspect the composition's tools as a final stable fallback.
+    if type(comp.GetToolList) == "function" then
+        local tools = comp:GetToolList()
+        if type(tools) == "table" then
+            for key, candidate in pairs(tools) do
+                local ok, inputKeys = pcall(candidate.GetData, candidate, "InputKeys")
+                if ok and inputKeys ~= nil then
+                    return candidate, tostring(key)
+                end
+            end
+        end
+    end
+    return nil, nil
+end
+
+local function print_imported_tools(comp)
+    if type(comp.GetToolList) ~= "function" then
+        print("  Diagnostic: Fusion composition does not expose GetToolList")
+        return
+    end
+    local ok, tools = pcall(comp.GetToolList, comp)
+    if not ok or type(tools) ~= "table" then
+        print("  Diagnostic: GetToolList failed")
+        return
+    end
+    print("  Diagnostic: tools after import:")
+    for key, candidate in pairs(tools) do
+        local name = tostring(key)
+        local regId = ""
+        local displayName = ""
+        if candidate and type(candidate.GetAttrs) == "function" then
+            local attrsOk, attrs = pcall(candidate.GetAttrs, candidate)
+            if attrsOk and type(attrs) == "table" then
+                regId = tostring(attrs.TOOLS_RegID or attrs.TOOLST_RegID or "")
+                displayName = tostring(attrs.TOOLS_Name or attrs.TOOLST_Name or "")
+            end
+        end
+        print("    " .. name .. " | " .. displayName .. " | " .. regId)
+    end
 end
 
 -- AppendToTimeline fails *silently* when the target slot on the track is already
@@ -166,30 +275,6 @@ local function rollback_media_pool_changes(originalBin, updatedBin)
     mediaPool:DeleteFolders({ updatedBin })
 end
 
-local function read_file(path)
-    local file = io.open(path, "rb")
-    if not file then
-        return nil
-    end
-    local content = file:read("*a")
-    file:close()
-    return content
-end
-
-local function write_file(path, content)
-    local file, err = io.open(path, "wb")
-    if not file then
-        return false, err
-    end
-    file:write(content)
-    file:close()
-    return true
-end
-
-local function write_version_module(version)
-    return write_file(PATHS.versionModule, "return " .. string.format("%q", version) .. "\n")
-end
-
 ------------------------------------------------------------------------
 -- Workflow steps
 ------------------------------------------------------------------------
@@ -197,7 +282,10 @@ end
 local function step_find_or_import_caption_bin()
     print("[1/7] Finding existing caption bin…")
 
-    local originalBin = find_root_subfolder(AUTOSUBS_BIN)
+    -- A previous failed run can split the two source items across duplicate
+    -- bins. The caption template is the authoritative source bin; the Basic
+    -- Template is recovered separately in step 3.
+    local originalBin = find_root_subfolder_with_caption_template(AUTOSUBS_BIN)
     if originalBin then
         print("  Found: " .. originalBin:GetName())
         return originalBin
@@ -214,7 +302,7 @@ local function step_find_or_import_caption_bin()
         return nil, "Failed to import caption bin"
     end
 
-    originalBin = find_root_subfolder(AUTOSUBS_BIN)
+    originalBin = find_root_subfolder_with_caption_template(AUTOSUBS_BIN)
     if not originalBin then
         return nil, "Failed to find imported " .. AUTOSUBS_BIN .. " bin"
     end
@@ -240,7 +328,19 @@ local function step_move_basic_template(originalBin, updatedBin)
 
     local basicTemplate = find_clip_by_name(originalBin, BASIC_TEMPLATE)
     if not basicTemplate then
-        return nil, "Failed to find " .. BASIC_TEMPLATE .. " in " .. originalBin:GetName()
+        -- Recover from a previous partial run where Basic Template was moved
+        -- into a different duplicate AutoSubs bin before the updater failed.
+        for _, folder in ipairs(mediaPool:GetRootFolder():GetSubFolderList()) do
+            if folder:GetName() == AUTOSUBS_BIN then
+                basicTemplate = find_clip_by_name(folder, BASIC_TEMPLATE)
+                if basicTemplate then
+                    break
+                end
+            end
+        end
+    end
+    if not basicTemplate then
+        return nil, "Failed to find " .. BASIC_TEMPLATE .. " in any " .. AUTOSUBS_BIN .. " bin"
     end
 
     if not mediaPool:MoveClips({ basicTemplate }, updatedBin) then
@@ -249,41 +349,6 @@ local function step_move_basic_template(originalBin, updatedBin)
 
     print("  Moved: " .. BASIC_TEMPLATE)
     return true
-end
-
--- Getting the right comp needs both APIs, because each one can only do half the
--- job:
---   * The Resolve API (timelineItem:GetFusionCompByIndex) reliably identifies the
---     appended clip's comp and round-trips SetData/GetData, but Paste on that
---     object always returns false and adds nothing.
---   * The Fusion API (fu:GetCurrentComp) can Paste, but "current" is whatever comp
---     was last active. Appending does not change it, and a long-running session
---     accumulates hundreds of open comps, so it is effectively arbitrary.
--- So: stamp a one-off token through the Resolve API, make the comp active, then
--- refuse to paste unless the active comp reports that same token back.
-local function resolve_active_comp(clip)
-    local rComp = clip:GetFusionCompByIndex(1)
-    if not rComp then
-        return nil, "Failed to get the appended clip's Fusion comp"
-    end
-
-    local token = string.format("%s-%d-%d", TEMPLATE_VERSION, os.time(), math.random(1e6))
-    rComp:SetData(TOKEN_DATA_KEY, token)
-    if rComp:GetData(TOKEN_DATA_KEY) ~= token then
-        return nil, "Could not stamp the appended clip's Fusion comp"
-    end
-
-    local names = clip:GetFusionCompNameList() or {}
-    if names[1] then
-        clip:LoadFusionCompByName(names[1])
-    end
-    resolve:OpenPage("fusion")
-
-    local comp = fu:GetCurrentComp()
-    if not comp or comp:GetData(TOKEN_DATA_KEY) ~= token then
-        return nil, "The active Fusion comp is not the appended clip's comp; refusing to paste"
-    end
-    return comp
 end
 
 local function step_update_caption_template(template)
@@ -295,37 +360,78 @@ local function step_update_caption_template(template)
     end
     print("  Appended template to temporary video track " .. temp.trackIndex)
 
-    local comp, compErr = resolve_active_comp(temp.clip)
-    if not comp then
+    -- Resolve 21 Free silently ignores Fusion Paste(settings). Importing a
+    -- real .comp through the Resolve TimelineItem API creates the composition
+    -- without depending on whichever Fusion comp happens to be active.
+    if type(temp.clip.ImportFusionComp) ~= "function" then
         remove_temp_track(temp)
-        return nil, compErr
+        return nil, "This Resolve build does not expose TimelineItem:ImportFusionComp"
     end
 
-    local oldTool = comp:FindTool("AutoSubs")
-    if oldTool then
-        oldTool:Delete()
-        print("  Removed existing AutoSubs tool")
-    end
-
-    local settings = bmd.readfile(PATHS.macro)
-    if not settings then
+    local oldNames = temp.clip:GetFusionCompNameList() or {}
+    local importedOk, comp = pcall(temp.clip.ImportFusionComp, temp.clip, PATHS.macroComp)
+    if not importedOk or not comp then
         remove_temp_track(temp)
-        return nil, "Failed to read macro: " .. PATHS.macro
+        return nil, "Resolve could not import the generated AutoSubs Fusion composition"
     end
-    if not comp:Paste(settings) then
-        remove_temp_track(temp)
-        return nil, "Fusion rejected the macro paste"
-    end
+    bmd.wait(0.5)
 
-    local autoSubs = comp:FindTool("AutoSubs")
-    local mediaOut = comp:FindTool("MediaOut1")
-    if not autoSubs or not mediaOut then
+    -- ImportFusionComp adds a composition. Remove the original empty template
+    -- composition so the exported clip has one unambiguous comp at index 1.
+    local importedName = nil
+    if type(comp.GetAttrs) == "function" then
+        local attrsOk, attrs = pcall(comp.GetAttrs, comp)
+        if attrsOk and type(attrs) == "table" then
+            importedName = attrs.COMPS_Name
+        end
+    end
+    if not importedName then
+        local currentNames = temp.clip:GetFusionCompNameList() or {}
+        for _, currentName in ipairs(currentNames) do
+            local wasAlreadyThere = false
+            for _, oldName in ipairs(oldNames) do
+                if currentName == oldName then
+                    wasAlreadyThere = true
+                    break
+                end
+            end
+            if not wasAlreadyThere then
+                importedName = currentName
+                break
+            end
+        end
+    end
+    if importedName and type(temp.clip.DeleteFusionCompByName) == "function" then
+        for _, oldName in ipairs(oldNames) do
+            if oldName ~= importedName then
+                pcall(temp.clip.DeleteFusionCompByName, temp.clip, oldName)
+            end
+        end
+    end
+    local remainingComps = temp.clip:GetFusionCompCount() or 0
+    if remainingComps ~= 1 then
         remove_temp_track(temp)
         return nil, string.format(
-            "Missing tools after paste (AutoSubs=%s, MediaOut1=%s)",
+            "Resolve imported the new composition but left %d Fusion compositions on the temporary clip",
+            remainingComps
+        )
+    end
+
+    local autoSubs, autoSubsName = find_autosubs_tool(comp)
+    local mediaOut = comp:FindTool("MediaOut1")
+    if not autoSubs or not mediaOut then
+        if not autoSubs then
+            print_imported_tools(comp)
+        end
+        remove_temp_track(temp)
+        return nil, string.format(
+            "Missing tools after import (AutoSubs=%s, MediaOut1=%s)",
             tostring(autoSubs ~= nil),
             tostring(mediaOut ~= nil)
         )
+    end
+    if autoSubsName ~= "Template" then
+        print("  Resolve renamed imported macro to " .. tostring(autoSubsName))
     end
 
     mediaOut:ConnectInput("Input", autoSubs)
@@ -334,14 +440,22 @@ local function step_update_caption_template(template)
     -- and confirm through the Resolve API that the edit really landed on the
     -- timeline clip rather than on some other comp that matched by accident.
     comp:SetData(VERSION_DATA_KEY, TEMPLATE_VERSION)
-    local landed = temp.clip:GetFusionCompByIndex(1)
-    if not landed or landed:GetData(VERSION_DATA_KEY) ~= TEMPLATE_VERSION then
+    local landed = nil
+    local compCount = temp.clip:GetFusionCompCount() or 0
+    for index = 1, compCount do
+        local candidate = temp.clip:GetFusionCompByIndex(index)
+        if candidate and candidate:GetData(VERSION_DATA_KEY) == TEMPLATE_VERSION then
+            landed = candidate
+            break
+        end
+    end
+    if not landed then
         remove_temp_track(temp)
-        return nil, "The pasted macro did not land on the timeline clip's comp"
+        return nil, "The imported macro did not land on the timeline clip's comp"
     end
 
     resolve:OpenPage("edit")
-    print("  Macro pasted and connected to MediaOut1")
+    print("  Fusion composition imported and connected to MediaOut1")
     return temp
 end
 
@@ -406,71 +520,23 @@ local function step_version_and_export(updatedBin, newTemplate)
     newTemplate:SetName(VERSIONED_CAPTION)
     print("  Renamed template → " .. VERSIONED_CAPTION)
 
+    -- Resolve's Workspace Lua does not expose os.remove or os.rename. Export
+    -- directly to the destination so Resolve itself performs the file write;
+    -- this also avoids a second restricted-Lua promotion step.
+    if updatedBin:Export(PATHS.captionBin) then
+        print("  Exported caption-bin.drb + version " .. TEMPLATE_VERSION)
+        return true
+    end
+
+    -- Keep a useful recovery artifact if Resolve refuses to overwrite the
+    -- existing destination. The updater will report the exact path instead of
+    -- failing with an unrelated missing-Lua-function error.
     local tmpBin = PATHS.captionBin .. ".tmp.drb"
-    local bakBin = PATHS.captionBin .. ".bak.drb"
-    os.remove(tmpBin)
-    os.remove(bakBin)
-
-    if not updatedBin:Export(tmpBin) then
-        return nil, "Failed to export caption bin"
+    safe_remove(tmpBin)
+    if updatedBin:Export(tmpBin) then
+        return nil, "Resolve could not overwrite caption-bin.drb; the updated bin was exported to " .. tmpBin
     end
-
-    -- Keep the previous bin intact until the new one is in place, so a failed
-    -- promote never leaves the repo without caption-bin.drb.
-    local probe = io.open(PATHS.captionBin, "rb")
-    local hadOld = probe ~= nil
-    if probe then
-        probe:close()
-    end
-
-    if hadOld then
-        local bakOk, bakErr = os.rename(PATHS.captionBin, bakBin)
-        if not bakOk then
-            os.remove(tmpBin)
-            return nil, "Failed to backup caption bin: " .. tostring(bakErr)
-        end
-    end
-
-    local renameOk, renameErr = os.rename(tmpBin, PATHS.captionBin)
-    if not renameOk then
-        os.remove(tmpBin)
-        if hadOld then
-            os.rename(bakBin, PATHS.captionBin)
-        end
-        return nil, "Failed to replace caption bin: " .. tostring(renameErr)
-    end
-
-    -- Version module last: on failure restore the previous bin + version so the
-    -- artifact pair never diverges.
-    local previousVersion = read_file(PATHS.versionModule)
-    local ok, err = write_version_module(TEMPLATE_VERSION)
-    if not ok then
-        if hadOld then
-            -- Restore the previous artifact before discarding the promoted one. If
-            -- the restore fails, put the promoted artifact back so the repo never
-            -- loses its packaged caption-bin.drb.
-            local recovery = PATHS.captionBin .. ".recovery.drb"
-            os.remove(recovery)
-            os.rename(PATHS.captionBin, recovery)
-            local restoreOk, restoreErr = os.rename(bakBin, PATHS.captionBin)
-            if not restoreOk then
-                os.rename(recovery, PATHS.captionBin)
-                -- The promoted bin is the new one; keep the version module paired
-                -- with it instead of reverting to the previous version.
-                write_version_module(TEMPLATE_VERSION)
-                return nil, "Failed to write caption template version and could not restore previous caption bin: " .. tostring(restoreErr)
-            end
-            os.remove(recovery)
-        end
-        if previousVersion then
-            write_file(PATHS.versionModule, previousVersion)
-        end
-        return nil, "Failed to write caption template version: " .. tostring(err)
-    end
-
-    os.remove(bakBin)
-    print("  Exported caption-bin.drb + version " .. TEMPLATE_VERSION)
-    return true
+    return nil, "Failed to export caption bin"
 end
 
 local function step_cleanup(originalBin, temp)

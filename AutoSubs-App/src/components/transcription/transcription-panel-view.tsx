@@ -15,6 +15,7 @@ import type {
 import { TranscriptionHeader } from "./transcription-header";
 import { CompletionStepItem } from "@/components/processing/completion-step-item";
 import { ProcessingStepsList } from "./processing-steps-list";
+import { CaptionStylePreview } from "./caption-style-preview";
 import { RunSummaryCard } from "./run-summary";
 import { CompactSettingsRow, SectionHeader } from "./section-row";
 import {
@@ -207,7 +208,8 @@ export function TranscriptionPanelView({
       />
 
       <div className="flex-1 min-h-0 flex flex-col p-3.5 pt-1.5 pb-4">
-        {showProcessing && (
+        {hasCompletedRun && <CaptionStylePreview />}
+        {showProcessing && !hasCompletedRun && (
           <ProcessingStepsList
             steps={processingSteps}
             isProcessing={isProcessing}

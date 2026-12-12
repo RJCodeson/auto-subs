@@ -4,8 +4,9 @@
 -- and bmd.readdir from the state that runs Workspace > Scripts scripts. This
 -- file therefore provides everything the modules need without those globals:
 --   * platform detection (no ffi)
---   * a `require` replacement (AutoSubs_require) built on loadfile
---   * a base64 encoder for the Fusion.prefs response channel
+--   * a `require` replacement (AutoSubs_require) built on embedded loadstring
+--     or Fusion:OpenFile for Resolve 21.1.2+
+--   * a base64 encoder for the response channel
 --   * the mailbox path the file-bridge shares with the desktop app
 --
 -- The chunk returns the boot function; entry scripts run it as:
@@ -91,7 +92,46 @@ local function fusion_object()
             fu = r:Fusion()
         end
     end
+    if fu == nil then
+        local host = rawget(_G, "bmd")
+        if host and type(host.scriptapp) == "function" then
+            local ok, value = pcall(host.scriptapp, "Fusion")
+            if ok then fu = value end
+        end
+    end
     return fu
+end
+
+-- Resolve 21.1.2+ removes loadfile/dofile from Workspace scripts, but the
+-- Fusion file API remains available. Read a Lua source file line-by-line and
+-- compile it so modules and mailbox requests use the supported API.
+local function fusion_loadfile(path)
+    local fu = fusion_object()
+    if not fu or type(fu.OpenFile) ~= "function" or type(loadstring) ~= "function" then
+        return nil, "Fusion:OpenFile or loadstring is unavailable"
+    end
+    local mode = rawget(_G, "FILE_MODE_READ") or 1
+    local opened, file = pcall(fu.OpenFile, fu, path, mode)
+    if not opened or not file then
+        return nil, "could not open " .. tostring(path)
+    end
+    local lines = {}
+    while true do
+        local read_ok, line = pcall(file.ReadLine, file)
+        if not read_ok or line == nil then
+            break
+        end
+        lines[#lines + 1] = line
+    end
+    pcall(file.Close, file)
+    return loadstring(table.concat(lines), "@" .. path)
+end
+
+function _G.AutoSubs_loadfile(path)
+    if type(loadfile) == "function" then
+        return loadfile(path)
+    end
+    return fusion_loadfile(path)
 end
 
 local function bridge_alive(fu)
@@ -122,20 +162,32 @@ end
 -- out a settle window so a launch racing us can overwrite it, then read back.
 -- The loser sees someone else's token and leaves the bridge alone.
 local function claim_bridge(fu)
-    local token = tostring(os.time()) .. " " .. tostring({})
-    pcall(fu.SetPrefs, fu, "Global.AutoSubsBridge.Owner", token)
-    pcall(fu.SetPrefs, fu, "Global.AutoSubsBridge.Heartbeat", tostring(os.time()))
-    bmd.wait(0.3)
-    local ok, owner = pcall(fu.GetPrefs, fu, "Global.AutoSubsBridge.Owner")
-    if ok and owner == token then
-        _G.AUTOSUBS_OWNER = token
-        return true
+    -- A production AutoSubs.lua loop can be inside a Resolve API call when
+    -- the developer launcher asks it to stop. The old one-shot claim treated
+    -- that short race as "another launch won" and silently exited, leaving no
+    -- bridge at all. Retry the takeover while repeatedly nudging the previous
+    -- owner to leave.
+    for attempt = 1, 10 do
+        local token = tostring(os.time()) .. " " .. tostring({})
+        pcall(fu.SetPrefs, fu, "Global.AutoSubsBridge.Owner", token)
+        pcall(fu.SetPrefs, fu, "Global.AutoSubsBridge.Heartbeat", tostring(os.time()))
+        bmd.wait(0.3)
+        local ok, owner = pcall(fu.GetPrefs, fu, "Global.AutoSubsBridge.Owner")
+        if ok and owner == token then
+            _G.AUTOSUBS_OWNER = token
+            return true
+        end
+        if attempt < 10 then
+            pcall(fu.SetPrefs, fu, "Global.AutoSubsBridge.Stop",
+                tostring(os.time()) .. " " .. tostring({}))
+            bmd.wait(0.15)
+        end
     end
     return false
 end
 
 local function boot(resources_folder, app_executable, dev_mode, opts)
-    local platform = detect_platform()
+    local platform = (opts and opts.platform) or detect_platform()
     _G.AUTOSUBS_PLATFORM = platform
     _G.AUTOSUBS_SEP = (platform == "Windows") and "\\" or "/"
     -- The installed launcher bakes the mailbox dir in (os.getenv answers are
@@ -181,7 +233,8 @@ local function boot(resources_folder, app_executable, dev_mode, opts)
             end
         end
         if not claim_bridge(fu) then
-            return -- a racing launch claimed the bridge first
+            print("[AutoSubs] Could not take ownership of the Resolve bridge after retries")
+            return false, "Could not take ownership of the Resolve bridge after retries"
         end
     end
 
@@ -197,7 +250,15 @@ local function boot(resources_folder, app_executable, dev_mode, opts)
             return loaded[name]
         end
         local path = modules_path .. _G.AUTOSUBS_SEP .. name .. ".lua"
-        local chunk, load_err = loadfile(path)
+        local chunk, load_err
+        local embedded = rawget(_G, "AUTOSUBS_MODULE_SOURCES")
+        if embedded and embedded[name] and type(loadstring) == "function" then
+            chunk, load_err = loadstring(embedded[name], "@" .. path)
+        elseif type(AutoSubs_loadfile) == "function" then
+            chunk, load_err = AutoSubs_loadfile(path)
+        else
+            load_err = "Resolve Lua sandbox provides neither embedded source nor AutoSubs_loadfile"
+        end
         if not chunk then
             error("AutoSubs module '" .. name .. "' not found at: " .. path
                 .. (load_err and (" (" .. tostring(load_err) .. ")") or ""), 2)
@@ -211,7 +272,7 @@ local function boot(resources_folder, app_executable, dev_mode, opts)
     end
 
     local AutoSubs = _G.AutoSubs_require("autosubs_core")
-    AutoSubs:Init(app_executable, resources_folder, dev_mode)
+    return AutoSubs:Init(app_executable, resources_folder, dev_mode)
 end
 
 return boot

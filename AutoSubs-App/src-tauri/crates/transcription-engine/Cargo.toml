@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 whisper-rs = { version = "0.16.0", default-features = false, features = ["tracing_backend"] }
-diarize = { path = "../diarize" }
+diarize = { path = "../diarize", optional = true }
 transcribe-rs = { version = "0.3.11", features = ["onnx"] }
 hf-hub = "0.5.0"
 dirs = "5.0"
@@ -26,14 +26,15 @@ futures = "0.3"
 tokio = { version = "1", features = ["time", "macros", "rt-multi-thread", "sync"] }
 tokio-util = "0.7"
 unicode-segmentation = "1.11"
-ort = { version = "=2.0.0-rc.12", features = ["ndarray"] }
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-24"] }
 ndarray = "0.16"
 uroman = "0.6.5"
 unicode-normalization = "0.1"
 
 [features]
 coreml = ["whisper-rs/coreml", "diarize/coreml", "ort/coreml"]
-directml = ["diarize/directml", "ort/directml"]
+directml = ["diarize?/directml", "ort/directml", "ort/copy-dylibs"]
+speaker-diarization = ["dep:diarize"]
 load-dynamic = ["ort/load-dynamic"]
 cuda = ["whisper-rs/cuda", "diarize/load-dynamic", "load-dynamic"]
 openblas = ["whisper-rs/openblas"]
@@ -44,7 +45,7 @@ vulkan = ["whisper-rs/vulkan"]
 # Platform/arch presets
 mac-aarch = ["coreml", "metal"]
 mac-x86_64 = ["metal", "diarize/load-dynamic", "load-dynamic"]
-windows = ["vulkan", "directml"]  # Whisper GPU via Vulkan + Pyannote via DirectML (requires Vulkan SDK: https://vulkan.lunarg.com)
+windows = ["vulkan", "directml", "speaker-diarization"]  # Full Windows GPU profile
 linux = ["vulkan"]
 
 # Note: Had issues with OpenBLAS + Vulkan, so removed OpenBLAS

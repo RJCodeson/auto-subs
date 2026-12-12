@@ -343,6 +343,18 @@ export function ResolveProvider({ children }: { children: React.ReactNode }) {
               progressResult.detail,
               "GetExportProgress",
             );
+          } else if (progressResult.active === false) {
+            // A render that disappeared without a completed/cancelled/error
+            // flag must not keep this loop alive forever. This can happen if
+            // Resolve stops a job, the bridge is restarted, or a stale render
+            // job is cleaned up between polls.
+            const message = progressResult.message || "Audio export stopped before completion";
+            const detail = progressResult.detail ||
+              "Resolve no longer reports an active AutoSubs audio export.";
+            console.error("Export stopped unexpectedly:", message, detail);
+            setIsExporting(false);
+            setExportProgress(0);
+            throw new ResolveApiError(message, detail, "GetExportProgress");
           }
 
           // Wait before next poll (avoid overwhelming the server)

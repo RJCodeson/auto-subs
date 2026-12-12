@@ -11,7 +11,7 @@ publish = false
 eyre = "0.6.12"
 hound = "3.5.1"
 ndarray = "0.16"
-ort = { version = "2.0.0-rc.12", features = ["ndarray"] }
+ort = { version = "2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-24"] }
 knf-rs = { path = "crates/knf-rs", version = "0.3.2", features = [] }
 sysinfo = "0.37.2"
 ndarray-npy = { version = "0.9.1", default-features = false, features = ["npz"] }
@@ -23,7 +23,7 @@ ort-ndarray = { package = "ndarray", version = "0.17" }
 [features]
 default = []
 coreml = ["ort/coreml"]
-directml = ["ort/directml"]
+directml = ["ort/directml", "ort/copy-dylibs"]
 load-dynamic = ["ort/load-dynamic"]
 
 [[example]]

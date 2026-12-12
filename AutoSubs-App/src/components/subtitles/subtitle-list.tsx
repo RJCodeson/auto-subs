@@ -289,6 +289,19 @@ const SubtitleList = ({
 
     const handleMoveLastWordToNext = (index: number) => moveWord(index, "next");
 
+    const toggleWordEmphasis = (subtitleIndex: number, wordIndex: number) => {
+        const subtitle = subtitlesRef.current[subtitleIndex];
+        if (!subtitle?.words?.[wordIndex]) return;
+        const next = [...subtitlesRef.current];
+        next[subtitleIndex] = {
+            ...subtitle,
+            words: subtitle.words.map((word, index) =>
+                index === wordIndex ? { ...word, emphasized: !word.emphasized } : word,
+            ),
+        };
+        showSubtitles(next, subtitleIndex);
+    };
+
     const renderHighlightedText = (text: string, query: string) => {
         if (!query.trim() || !text) return text;
 
@@ -552,6 +565,28 @@ const SubtitleList = ({
                                                 </TooltipContent>
                                             </Tooltip>
                                         </ButtonGroup>
+                                        ) : null}
+
+                                        {isSelected && subtitle.words.length > 0 ? (
+                                            <div className="mt-3 flex flex-wrap gap-1.5 rounded-md border border-border/60 bg-muted/20 p-2">
+                                                {subtitle.words.map((word, wordIndex) => (
+                                                    <Button
+                                                        key={`${wordIndex}-${word.start}`}
+                                                        type="button"
+                                                        size="sm"
+                                                        variant={word.emphasized ? "default" : "outline"}
+                                                        className="h-7 px-2 text-xs"
+                                                        aria-pressed={word.emphasized === true}
+                                                        onMouseDown={(e) => e.preventDefault()}
+                                                        onClick={(e) => {
+                                                            e.stopPropagation();
+                                                            toggleWordEmphasis(index, wordIndex);
+                                                        }}
+                                                    >
+                                                        {word.word}
+                                                    </Button>
+                                                ))}
+                                            </div>
                                         ) : null}
                                     </div>
                                 </div>

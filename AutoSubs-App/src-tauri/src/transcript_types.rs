@@ -9,6 +9,8 @@ pub struct WordTimestamp {
     pub end: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probability: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emphasized: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

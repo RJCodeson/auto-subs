@@ -6,6 +6,7 @@ of the integration's complexity comes from supporting both.
 | | AutoSubs Caption (bundled Fusion macro) | Resolve Text+ / Fusion title |
 |---|---|---|
 | Word by word highlight | Yes | No |
+| Manual word emphasis | Yes, using the selected preset highlight style | No |
 | In and out animation | Yes | No |
 | Where the look is edited | Fusion, saved back as an AutoSubs preset | Resolve, as part of the template |
 | Per speaker colour | Yes, merged into the preset | Yes, on the Text+ style slots |
@@ -71,13 +72,20 @@ own viewer still export, then restores the tracks and the playhead.
 
 ## Fusion Macro (`autosubs-macro.setting`)
 
-The macro is a Fusion template stored as a `.setting` file. It renders animated captions with per-word highlighting using Text+, StyledTextFollower, KeyStretcherMod, BezierSpline, and XYPath tools.
+The macro is a Fusion template stored as a `.setting` file. It renders animated captions with per-word highlighting using Text+, StyledTextFollower, KeyStretcherMod, BezierSpline, and XYPath tools. Words marked for emphasis in the AutoSubs editor use the selected preset's highlight treatment in Resolve.
 
 Lua functions embedded in the macro's `CustomData` field handle preset get/set (`GetInputValues`, `SetInputValues`), animation logic (`SetAnimations`), word-timing highlight updates (`UpdateHighlight`), and text wrap (`UpdateWrap`).
 
 ### Text wrap (Resolve 20+)
 
 The Style tab exposes **Wrap to Text Box** and **Box Width**. These map onto native Text+ Layout inputs (`LayoutType`, `Wrap`, `LayoutWidth`) because the macro hides the Layout tab. Wrap is off by default so existing captions keep a single line. Requires DaVinci Resolve 20 or later; on older versions the controls are harmless no-ops.
+
+Word-by-word mode is deliberately literal: it reveals exactly one word at a
+time. There is no words-per-pop setting. The bottom of the Style tab also has
+**Copy Full Text+ Style to All Captions** and **Apply Full Text+ Style to This
+Caption**. These copy the underlying Text+ and Follower appearance—font, size,
+position, layout, spacing, shading, and other static visual inputs—while
+leaving each caption's own text and timing animation intact.
 
 ### Recommended Development Extension
 

@@ -1,4 +1,6 @@
 import type { CaptionPreset, CaptionStyle, Template } from "@/types";
+import { DEFAULT_PRESET_ID } from "@/presets/built-in-presets";
+import { useCaptionPreviewStore } from "@/stores/caption-preview-store";
 
 /**
  * Display name of the bundled Fusion macro template in Resolve's media pool.
@@ -20,12 +22,14 @@ export function resolveCaptionStyle(
     style: CaptionStyle,
     getPreset: (id: string) => CaptionPreset | undefined,
 ): ResolvedCaptionStyle {
-    if (style.source === "resolve") {
-        return { templateName: style.templateName };
-    }
+    // Caption placement is intentionally one pipeline now. A legacy
+    // `resolve` selection is normalized to the default AutoSubs preset rather
+    // than creating a plain Text+ clip with no animation controls.
+    const presetId = style.source === "autosubs" ? style.presetId : DEFAULT_PRESET_ID;
+    const preview = useCaptionPreviewStore.getState();
     return {
         templateName: AUTOSUBS_CAPTION_TEMPLATE,
-        presetSettings: getPreset(style.presetId)?.macroSettings,
+        presetSettings: (preview.presetId === presetId ? preview.settings : null) ?? getPreset(presetId)?.macroSettings,
     };
 }
 
@@ -39,10 +43,8 @@ export function describeCaptionStyle(
     getPreset: (id: string) => CaptionPreset | undefined,
     fallback: string,
 ): string {
-    if (style.source === "resolve") {
-        return style.templateName || fallback;
-    }
-    return getPreset(style.presetId)?.name ?? fallback;
+    const presetId = style.source === "autosubs" ? style.presetId : DEFAULT_PRESET_ID;
+    return getPreset(presetId)?.name ?? fallback;
 }
 
 /**
@@ -57,14 +59,11 @@ export function describeCaptionStyle(
 export function isStyleAvailable(
     style: CaptionStyle,
     presets: CaptionPreset[],
-    templates: Template[],
-    templatesLoaded: boolean,
+    _templates: Template[],
+    _templatesLoaded: boolean,
 ): boolean {
-    if (style.source === "autosubs") {
-        return presets.some((preset) => preset.id === style.presetId);
-    }
-    if (!templatesLoaded) return true;
-    return templates.some((template) => template.value === style.templateName);
+    const presetId = style.source === "autosubs" ? style.presetId : DEFAULT_PRESET_ID;
+    return presets.some((preset) => preset.id === presetId);
 }
 
 /** True when this template entry is the bundled AutoSubs macro. */

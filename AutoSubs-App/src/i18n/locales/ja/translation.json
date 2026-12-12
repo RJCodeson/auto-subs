@@ -594,6 +594,7 @@
     "replaceAll": "すべて置換 ({{count}})"
   },
   "captions": {
+    "preview": { "title": "字幕プレビュー", "approximate": "アプリで確認 · 最終表示はResolve", "chooseStyle": "字幕スタイルを選択", "pause": "プレビューを一時停止", "play": "プレビューを再生", "edit": "スタイルを編集", "font": "フォント", "fontStyle": "フォントスタイル", "chooseFontStyle": "スタイルを選択", "searchFont": "インストール済みフォントを検索", "noFonts": "一致するフォントはありません", "fontUnavailable": "インストール済みフォントを選択", "size": "サイズ", "fill": "塗り", "outline": "縁取り", "shadow": "影", "highlight": "強調", "saveCopy": "新しいスタイルとして保存", "save": "スタイルを保存" },
     "track": {
       "label": "出力トラック",
       "placeholder": "トラックを選択",
@@ -635,7 +636,11 @@
       "success": "字幕クリップ{{count}}件を更新しました",
       "noMatches": "一致するAutoSubsクリップがありません",
       "partial": "{{updated}}件更新、{{failed}}件失敗",
-      "failed": "タイムラインのスタイルを更新できませんでした"
+      "failed": "タイムラインのスタイルを更新できませんでした",
+      "scopeCurrent": "選択した字幕",
+      "scopeTrack": "このトラックの字幕",
+      "scopeAll": "文字起こしの全字幕",
+      "sourceCurrent": "選択したスタイルをコピー"
     },
     "send": {
       "adding": "送信中...",

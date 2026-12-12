@@ -63,7 +63,7 @@ function throwIfError(data: any, fallbackFunc?: string): void {
  *
  * The bridge is a file mailbox, not HTTP: Resolve 21.1 sandboxes the Lua
  * scripting state (no io/ffi/package/require), so the Rust backend writes a
- * `request.lua` chunk that the Lua server picks up with `loadfile`, and the
+ * `request.lua` Lua chunk that the Resolve server reads through Fusion:OpenFile, and the
  * Lua server answers by writing to `Fusion.prefs` via `SavePrefs()`, which
  * Rust polls. See `src-tauri/src/resolve_bridge.rs`.
  */
@@ -200,6 +200,9 @@ export interface BatchApplyStyleResult {
   fontSwap?: FontSwapInfo | null;
 }
 
+export type CaptionStyleScope = 'all' | 'current' | 'track';
+export type CaptionStyleSource = 'preset' | 'current';
+
 export interface GeneratePreviewResult {
   path: string;
   fontSwap?: FontSwapInfo | null;
@@ -246,6 +249,8 @@ export async function applyStylesToTimeline(
   filename: string,
   targetSpeakerId?: string,
   presetSettings?: Record<string, unknown>,
+  scope: CaptionStyleScope = 'all',
+  source: CaptionStyleSource = 'preset',
 ): Promise<BatchApplyStyleResult> {
   const filePath = await getSubtitleDocumentPath(filename);
   const data = await callResolve({
@@ -253,6 +258,8 @@ export async function applyStylesToTimeline(
     filePath,
     targetSpeakerId,
     presetSettings,
+    scope,
+    source,
   });
   throwIfError(data, 'BatchApplyStyle');
   return data;

@@ -208,15 +208,16 @@ export function downloadedAuxiliaryModels(
   downloaded: string[],
   maxSpeakers: number | null,
   diarizeBackend: DiarizeBackend,
+  includeSpeakerModels = true,
 ): Model[] {
   const has = (m: Model) => downloaded.includes(m.value);
   const liteInUse =
     diarizeBackend === "pyannote" || (maxSpeakers ?? 0) > SORTFORMER_MAX_SPEAKERS;
   const result: Model[] = [];
-  if (has(diarizeSortformerModel)) {
+  if (includeSpeakerModels && has(diarizeSortformerModel)) {
     result.push({ ...diarizeSortformerModel, isDownloaded: true, unused: liteInUse });
   }
-  if (has(diarizeModel)) {
+  if (includeSpeakerModels && has(diarizeModel)) {
     result.push({ ...diarizeModel, isDownloaded: true, unused: !liteInUse });
   }
   if (has(alignerModel)) {

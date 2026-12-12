@@ -97,6 +97,8 @@ async fn prepare_speech_segments(
     is_cancelled: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> eyre::Result<Vec<SpeechSegment>> {
     let speech_segments = if let Some(true) = options.enable_diarize {
+        #[cfg(feature = "speaker-diarization")]
+        {
         let resolved = DiarizeBackend::resolve(options.diarize_backend, options.max_speakers);
         tracing::info!("diarization backend: {resolved:?}");
         let backend = match resolved {
@@ -164,6 +166,13 @@ async fn prepare_speech_segments(
         }
 
         diarized
+        }
+        #[cfg(not(feature = "speaker-diarization"))]
+        {
+            return Err(eyre::eyre!(
+                "Speaker detection is not included in the balanced Resolve build"
+            ));
+        }
     } else if let Some(true) = options.enable_vad {
         let vad_model_path: PathBuf = if let Some(ref p) = cfg.vad_model_path {
             PathBuf::from(p)
@@ -435,7 +444,8 @@ impl Engine {
             cfg.vad_model_path = Some(vad_path.to_string_lossy().to_string());
         }
 
-        // Diarization models
+        // Diarization models are opt-in in the balanced Resolve build.
+        #[cfg(feature = "speaker-diarization")]
         if options.enable_diarize.unwrap_or(false) {
             match DiarizeBackend::resolve(options.diarize_backend, options.max_speakers) {
                 DiarizeBackend::Sortformer => {
@@ -452,6 +462,13 @@ impl Engine {
                     }
                 }
             }
+        }
+
+        #[cfg(not(feature = "speaker-diarization"))]
+        if options.enable_diarize.unwrap_or(false) {
+            return Err(eyre::eyre!(
+                "Speaker detection is not included in the balanced Resolve build"
+            ));
         }
 
         // Aligner model

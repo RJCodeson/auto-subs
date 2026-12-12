@@ -70,7 +70,8 @@
 						local keys = tool:GetData("InputKeys")
 						local settings = {}
 						for _, key in ipairs(keys) do
-							settings[key] = tool:GetInput(key)
+							local value = tool:GetInput(key)
+							settings[key] = value
 						end
 						return settings
 					end
@@ -89,10 +90,30 @@
 
 						-- Update animation, highlight, and wrap
 						loadstring(tool:GetData("SetAnimations"))()(comp, tool)
+					local timing = tool:GetData("WordTiming")
+					local literal = tool:GetData("ApplyLiteralWordText")
+					if timing and literal then
+						local chunk = loadstring(literal)
+						if chunk then pcall(chunk(), comp, tool, timing) end
+					end
 						loadstring(tool:GetData("UpdateHighlight"))()(comp, tool)
 						local updateWrap = tool:GetData("UpdateWrap")
 						if updateWrap then
 							loadstring(updateWrap)()(comp, tool)
+						end
+						local visibility = tool:GetData("UpdateAnimationControlVisibility")
+						if visibility then
+							local chunk = loadstring(visibility)
+							if chunk then pcall(chunk(), tool) end
+						end
+					end
+				]],
+				UpdateAnimationControlVisibility = [[
+					return function(tool)
+						local visible = tool:GetInput("AnimationLevel") == 1
+						for _, key in ipairs({ "AnimationMode", "AnimationLength" }) do
+							local input = tool[key]
+							if input then pcall(input.SetAttrs, input, { INPB_IC_Visible = visible }) end
 						end
 					end
 				]],
@@ -181,10 +202,16 @@
 						local leadInFrames = animationMode == 1 and 0 or math.floor(animationLength * fps * 0.5 + 0.5)
 
 						local prevReveal = -1
-						for _, word in ipairs(wordTiming) do
+						for index, word in ipairs(wordTiming) do
+							-- Word by Word is literal: every transcript word receives its
+							-- own reveal frame. There is no grouping control.
 							local target = math.max(0, (word.startFrame or 0) - leadInFrames)
-							word.revealFrame = math.max(target, prevReveal + 1)
-							prevReveal = word.revealFrame
+							local reveal = target
+							if index > 1 then
+								reveal = math.max(reveal, prevReveal + 1)
+							end
+							word.revealFrame = reveal
+							if reveal > prevReveal then prevReveal = reveal end
 						end
 
 						return wordTiming
@@ -229,25 +256,31 @@
 					]],
 					ResetFade = [[
 						return function(ctx)
-							ctx.follower.Opacity1 = nil
-							ctx.follower.Opacity2 = nil
-							ctx.follower.Opacity3 = nil
-							ctx.follower.Opacity4 = nil
-							ctx.follower:SetInput("Opacity1", 1)
-							ctx.follower:SetInput("Opacity2", 1)
-							ctx.follower:SetInput("Opacity3", 1)
-							ctx.follower:SetInput("Opacity4", 1)
+							for i = 1, 4 do
+								local prop = "Opacity" .. i
+								pcall(ctx.follower.DisconnectInput, ctx.follower, prop)
+								ctx.follower[prop] = nil
+								ctx.follower:SetInput(prop, 1)
+							end
 						end
 					]],
 					-- PopIn: Add KeyStretcher modifiers to WordSizeX/Y with smooth ease-in
 					ApplyPopIn = [[
 						return function(ctx)
+							-- A larger overshoot makes the active word visibly pop instead of
+							-- looking like a subtle global scale change. When AnimationLevel is
+							-- Word by Word, StyledTextFollower applies this shape to each word
+							-- as its delay spline reveals it.
+							local popPeak = 1.16
+							local popStart = 0.72
+							local popSettle = math.max(ctx.animInEnd * 0.72, ctx.animInEnd - 1)
 							local sizeKeyframes
 							if ctx.mode == 0 then
 								-- In only
 								sizeKeyframes = {
-									[0] = { 0.8 },
-									[ctx.animInEnd] = { 1, LH = { -ctx.animInEnd, 0 } },
+									[0] = { popStart },
+									[math.max(1, math.floor(ctx.animInEnd * 0.55))] = { popPeak },
+									[popSettle] = { 1, LH = { -ctx.animInEnd, 0 } },
 									[100] = { 1 },
 								}
 							elseif ctx.mode == 1 then
@@ -255,14 +288,17 @@
 								sizeKeyframes = {
 									[0] = { 1 },
 									[ctx.animOutStart] = { 1 },
-									[100] = { 0.8 },
+									[math.min(99, ctx.animOutStart + math.max(1, math.floor(ctx.animInEnd * 0.55)))] = { popPeak },
+									[100] = { popStart },
 								}
 							else
 								-- Both (default)
 								sizeKeyframes = {
-									[0] = { 0.8 },
-									[ctx.animInEnd] = { 1, LH = { -ctx.animInEnd, 0 } },
+									[0] = { popStart },
+									[math.max(1, math.floor(ctx.animInEnd * 0.55))] = { popPeak },
+									[popSettle] = { 1, LH = { -ctx.animInEnd, 0 } },
 									[ctx.animOutStart] = { 1 },
+									[math.min(99, ctx.animOutStart + math.max(1, math.floor(ctx.animInEnd * 0.55)))] = { popPeak },
 									[100] = { 0 },
 								}
 							end
@@ -286,14 +322,11 @@
 					]],
 					ResetPopIn = [[
 						return function(ctx)
-							ctx.follower.LineSizeX = nil
-							ctx.follower.LineSizeY = nil
-							ctx.follower.WordSizeX = nil
-							ctx.follower.WordSizeY = nil
-							ctx.follower:SetInput("LineSizeX", 1)
-							ctx.follower:SetInput("LineSizeY", 1)
-							ctx.follower:SetInput("WordSizeX", 1)
-							ctx.follower:SetInput("WordSizeY", 1)
+							for _, prop in ipairs({ "LineSizeX", "LineSizeY", "WordSizeX", "WordSizeY" }) do
+								pcall(ctx.follower.DisconnectInput, ctx.follower, prop)
+								ctx.follower[prop] = nil
+								ctx.follower:SetInput(prop, 1)
+							end
 						end
 					]],
 					-- SlideUp: Add XYPath + KeyStretcher to Offset Y with smooth ease-in
@@ -347,16 +380,9 @@
 						return function(ctx)
 							for i = 1, 3 do
 								local offsetProp = "Offset" .. i
-								local offsetInput = ctx.follower[offsetProp]
-								if offsetInput then
-									local output = offsetInput:GetConnectedOutput()
-									if output then
-										local xyPath = output:GetTool()
-										if xyPath and xyPath.Name:match("XYPath") then
-											ctx.follower[offsetProp] = nil
-										end
-									end
-								end
+								pcall(ctx.follower.DisconnectInput, ctx.follower, offsetProp)
+								ctx.follower[offsetProp] = nil
+								ctx.follower:SetInput(offsetProp, 0)
 							end
 						end
 					]],
@@ -408,7 +434,6 @@
 						for _, anim in ipairs(registry) do
 							if tool:GetInput(anim.controlKey) == 1 then
 								table.insert(enabled, anim)
-								if anim.usesFade then needsFade = true end
 							end
 						end
 
@@ -450,26 +475,24 @@
 							return count
 						end
 
-						-- Get current spline settings to be modified
+						-- Resolve 21 does not expose SaveSettings/LoadSettings on the
+						-- delay spline tool. Update its keyframes through the supported
+						-- Fusion spline API instead.
 						local spline = loadstring(tool:GetData("GetDelaySpline"))()(comp, tool)
-						local settings = spline:SaveSettings()
 
 						if tool:GetInput("AnimationLevel") == 1 then
 							-- Restore word timing keyframes
 							local wordTiming = tool:GetData("WordTiming")
 							local keyframes = loadstring(tool:GetData("ConvertToDelayKeyframes"))()(comp, tool, wordTiming)
-
-							settings.Tools[spline.Name].KeyFrames = keyframes
-							spline:LoadSettings(settings)
+							spline:SetKeyFrames(keyframes, true)
 						else
 							-- Remove word timing keyframes
 							-- TODO: Investigate if easier to set Order type to Automatic
 							local text = tool:GetInput("Text")
 							if text and utf8len(text) > 0 then
-								settings.Tools[spline.Name].KeyFrames = {
+								spline:SetKeyFrames({
 									[utf8len(text)] = { 0, Flags = { StepIn = true } },
-								}
-								spline:LoadSettings(settings)
+								}, true)
 							end
 						end
 
@@ -477,6 +500,16 @@
 						if tool:GetInput("PopInEnabled") == 1 then
 							loadstring(tool:GetData("SetAnimations"))()(comp, tool)
 						end
+						local timing = tool:GetData("WordTiming")
+						local literal = tool:GetData("ApplyLiteralWordText")
+						if timing and literal then
+							local chunk = loadstring(literal)
+							if chunk then
+								local ok, err = pcall(chunk(), comp, tool, timing)
+								if not ok then print("[AutoSubs] Literal word text update failed: " .. tostring(err)) end
+							end
+						end
+						loadstring(tool:GetData("UpdateHighlight"))()(comp, tool)
 					end
 				]],
 				ConvertToDelayKeyframes = [[
@@ -502,31 +535,173 @@
 
 						local spline = loadstring(tool:GetData("GetDelaySpline"))()(comp, tool)
 
-						-- Get current spline data so we can modify the keyframes
-						local settings = spline:SaveSettings()
+						-- Resolve 21 does not expose SaveSettings/LoadSettings on the
+						-- delay spline tool. Update its keyframes through the supported
+						-- Fusion spline API instead.
 						if tool:GetInput("AnimationLevel") == 1 then
 							local keyframes = loadstring(tool:GetData("ConvertToDelayKeyframes"))()(comp, tool, wordTiming)
-							settings.Tools[spline.Name].KeyFrames = keyframes
+							spline:SetKeyFrames(keyframes, true)
 						else
 							-- Segment-level animation: reveal the entire text at once.
 							local text = tool:GetInput("Text")
 							if text and utf8len(text) > 0 then
-								settings.Tools[spline.Name].KeyFrames = {
+								spline:SetKeyFrames({
 									[utf8len(text)] = { 0, Flags = { StepIn = true } },
-								}
+								}, true)
 							else
-								settings.Tools[spline.Name].KeyFrames = {}
+								spline:SetKeyFrames({}, true)
 							end
 						end
-						-- Apply the modified settings back to the spline
-						spline:LoadSettings(settings)
 
 						tool:SetData("WordTiming", wordTiming)
+						local literal = tool:GetData("ApplyLiteralWordText")
+						if literal then
+							local chunk = loadstring(literal)
+							if chunk then
+								local ok, err = pcall(chunk(), comp, tool, wordTiming)
+								if not ok then print("[AutoSubs] Literal word text update failed: " .. tostring(err)) end
+							end
+						end
 						loadstring(tool:GetData("UpdateHighlight"))()(comp, tool)
+					end
+				]],
+				ApplyLiteralWordText = [[
+					return function(comp, tool, wordTiming)
+						local template = comp:FindTool("Template")
+						local cls = comp:FindTool("CharacterLevelStyling1")
+						if not template or not cls then return end
+
+						local fullText = tool:GetData("AutoSubs.FullCaptionText")
+							or (template and template:GetInput("Text"))
+							or tool:GetInput("Text")
+							or ""
+						local textSequence = comp:FindTool("TextSequence")
+						local textInput = cls.Text
+						if textInput then
+							pcall(textInput.SetAttrs, textInput, {
+								INPB_External = true,
+								INPB_DoNotifyChanged = true,
+							})
+						end
+
+						-- Resolve stores animated Styled Text as a typed value inside a
+						-- spline. A series of SetInput("Text", string, frame) calls is not
+						-- enough: without a text spline, the final call becomes the only
+						-- visible value. New templates contain TextSequence; older clips
+						-- get a best-effort modifier through the same API.
+						local function styled(value)
+							local ok, result = pcall(function()
+								return StyledText { Value = value or "" }
+							end)
+							return ok and result or (value or "")
+						end
+
+						local function ensure_sequence()
+							if textSequence then return textSequence end
+							pcall(cls.AddModifier, cls, "Text", "BezierSpline")
+							local current = cls.Text
+							local output = current and current:GetConnectedOutput()
+							textSequence = output and output:GetTool()
+							return textSequence
+						end
+
+						local function set_static(value)
+							local sequence = ensure_sequence()
+							if sequence then
+								local ok, err = pcall(sequence.SetKeyFrames, sequence, {
+									[0] = { 0, Flags = { StepIn = true, LockedY = true }, Value = styled(value) },
+								}, true)
+								if ok then return true end
+								print("[AutoSubs] TextSequence static update failed: " .. tostring(err))
+							end
+							pcall(cls.SetInput, cls, "Text", styled(value), 0)
+							return false
+						end
+
+						if tool:GetInput("AnimationLevel") ~= 1 or not wordTiming or #wordTiming == 0 then
+							set_static(fullText)
+							return
+						end
+
+						-- WordTiming indices are UTF-8 character positions, not byte positions.
+						local chars = {}
+						for char in fullText:gmatch("[^\128-\191][\128-\191]*") do
+							table.insert(chars, char)
+						end
+						local function range_text(first, last)
+							local out = {}
+							for index = math.max(1, first + 1), math.min(#chars, last + 1) do
+								table.insert(out, chars[index])
+							end
+							return table.concat(out)
+						end
+
+						local validation = {}
+						local sequence = ensure_sequence()
+						local keyframes = {}
+						local function add_key(frame, value)
+							keyframes[frame] = {
+								0,
+								Flags = { StepIn = true, LockedY = true },
+								Value = styled(value),
+							}
+						end
+
+						-- Empty first value guarantees no stale text is visible before the
+						-- first word. If the first word starts at frame 0 it replaces this
+						-- key at the same frame, which is the correct result.
+						add_key(0, "")
+						local previousFrame = -1
+						local sequenceText = {}
+						for index, word in ipairs(wordTiming) do
+							local revealFrame = word.revealFrame or word.startFrame or 0
+							revealFrame = math.max(0, revealFrame, previousFrame + 1)
+							local wordText = range_text(word.startIndex or 0, word.endIndex or 0)
+							-- WordTiming keeps spaces for full-caption indexing; a literal
+							-- one-word caption should not render that leading separator.
+							wordText = wordText:gsub("^%s+", "")
+							add_key(revealFrame, wordText)
+							table.insert(validation, string.format(
+								"%d@%d expected=%q ok=%s",
+								index, revealFrame, wordText, tostring(sequence ~= nil)
+							))
+							table.insert(sequenceText, string.format("%d@%d:%s", index, revealFrame, wordText))
+							previousFrame = revealFrame
+						end
+
+						local keyCount = 0
+						if sequence then
+							local ok, err = pcall(sequence.SetKeyFrames, sequence, keyframes, true)
+							if not ok then
+								print("[AutoSubs] TextSequence word update failed: " .. tostring(err))
+								sequence = nil
+							else
+								local readOk, frames = pcall(sequence.GetKeyFrames, sequence)
+								if readOk and type(frames) == "table" then
+									for _ in pairs(frames) do keyCount = keyCount + 1 end
+								end
+							end
+						else
+							-- Compatibility fallback for a legacy clip where Resolve could
+							-- not create the modifier. The new template never uses this path.
+							for frame, key in pairs(keyframes) do
+								pcall(cls.SetInput, cls, "Text", key.Value, frame)
+							end
+						end
+						local state = string.format("mode=one-word words=%s keys=%s expectedKeys=%s sequence=%s",
+							#wordTiming,
+							keyCount,
+							#wordTiming,
+							table.concat(sequenceText, " | "))
+						tool:SetData("AutoSubs.LastLiteralWordState", state)
+						tool:SetData("AutoSubs.LastLiteralValidation", table.concat(validation, " | "))
+						print("[AutoSubs] Literal text sequence: " .. state)
+						for _, result in ipairs(validation) do print("[AutoSubs] Literal text validation: " .. result) end
 					end
 				]],
 				UpdateTextContent = [[
 					return function(comp, tool, text)
+						tool:SetData("AutoSubs.FullCaptionText", text or "")
 						local function utf8len(s)
 							local _, count = s:gsub("[^\128-\191]", "")
 							return count
@@ -805,6 +980,179 @@
 						return nil
 					end
 				]],
+				MatchStyle = [[
+					return function(comp, tool, applyAll)
+						local function resolve_object()
+							local resolve = _G.resolve
+								or (fusion and fusion.GetResolve and fusion:GetResolve())
+								or (app and app.GetResolve and app:GetResolve())
+								or (bmd and bmd.scriptapp and bmd.scriptapp("Resolve"))
+								or (comp:GetApp() and comp:GetApp():GetResolve())
+							if type(resolve) ~= "userdata" and type(resolve) ~= "table" then
+								return nil
+							end
+							return resolve
+						end
+
+						local getter = tool:GetData("GetInputValues")
+						if type(getter) ~= "string" then
+							print("[AutoSubs] Cannot match style: current caption has no settings reader")
+							return
+						end
+						local getterChunk, getterErr = loadstring(getter)
+						if not getterChunk then
+							print("[AutoSubs] Cannot match style: " .. tostring(getterErr))
+							return
+						end
+						local settings = getterChunk()(tool)
+
+						-- The published AutoSubs controls are only a subset of Text+.
+						-- Copy the internal TextPlus/Follower inputs as well, while
+						-- deliberately leaving text and animation channels alone.
+						local templateSkip = {
+							Text = true, StyledText = true, Select = true,
+							SelectElement = true, GlobalIn = true, GlobalOut = true,
+							Comments = true,
+						}
+						local followerSkip = {
+							Text = true, StyledText = true, Order = true,
+							Delay = true, DelayType = true,
+							DelayByCharacterPosition = true, SelectElement = true,
+							TransformRotation = true, CharacterLevelStyling = true,
+							LastCharacter = true, ThisValue = true,
+							Keyframes = true, SourceStart = true, SourceEnd = true,
+							StretchStart = true, StretchEnd = true, Comments = true,
+						}
+
+						local function names_for(inputTool)
+							if not inputTool or type(inputTool.GetInputList) ~= "function" then return {} end
+							local ok, list = pcall(inputTool.GetInputList, inputTool)
+							if not ok or type(list) ~= "table" then return {} end
+							local names, seen = {}, {}
+							for key, value in pairs(list) do
+								local name = type(key) == "string" and key or nil
+								if not name and (type(value) == "table" or type(value) == "userdata") then
+									local attrsOk, attrs = pcall(value.GetAttrs, value)
+									if attrsOk and type(attrs) == "table" then
+										name = attrs.INPS_ID or attrs.INPS_Name
+									end
+								end
+								if type(name) == "string" and name ~= "" and not seen[name] then
+									seen[name] = true
+									table.insert(names, name)
+								end
+							end
+							return names
+						end
+
+						local function copy_tool(sourceTool, targetTool, role)
+							if not sourceTool or not targetTool then return 0 end
+							local skip = role == "template" and templateSkip or followerSkip
+							local copied = 0
+							for _, name in ipairs(names_for(sourceTool)) do
+								local animationChannel = role == "follower" and (
+									name:match("^Opacity[1-4]$")
+									or name:match("^Offset[1-3]$")
+									or name:match("^(LineSize|WordSize)[XY]$")
+								)
+								if not skip[name] and not animationChannel then
+									local valueOk, value = pcall(sourceTool.GetInput, sourceTool, name)
+									if valueOk and value ~= nil then
+										local setOk = pcall(targetTool.SetInput, targetTool, name, value)
+										if setOk then copied = copied + 1 end
+									end
+								end
+							end
+							return copied
+						end
+
+						local function copy_textplus_style(sourceComp, targetComp)
+							if not sourceComp or not targetComp then return 0 end
+							local sourceTemplate = sourceComp:FindTool("AutoSubsText") or sourceComp:FindToolByID("TextPlus")
+							local targetTemplate = targetComp:FindTool("AutoSubsText") or targetComp:FindToolByID("TextPlus")
+							local sourceFollower = sourceComp:FindTool("Follower1")
+							local targetFollower = targetComp:FindTool("Follower1")
+							return copy_tool(sourceTemplate, targetTemplate, "template")
+								+ copy_tool(sourceFollower, targetFollower, "follower")
+					end
+
+						local function find_autosubs(targetComp)
+							local direct = targetComp and targetComp:FindTool("AutoSubs")
+							if direct and type(direct:GetData("InputKeys")) == "table" then return direct end
+							if not targetComp or type(targetComp.GetToolList) ~= "function" then return nil end
+							local ok, list = pcall(targetComp.GetToolList, targetComp)
+							if not ok or type(list) ~= "table" then return nil end
+							for _, candidate in pairs(list) do
+								local keysOk, keys = pcall(candidate.GetData, candidate, "InputKeys")
+								if keysOk and type(keys) == "table" then
+									for _, key in ipairs(keys) do
+										if key == "AnimationLevel" then return candidate end
+									end
+								end
+							end
+							return nil
+						end
+
+						local function apply_to(targetComp, targetTool)
+							local setter = targetTool and targetTool:GetData("SetInputValues")
+							if type(setter) ~= "string" then
+								return false, "target caption has no settings writer"
+							end
+							local setterChunk, setterErr = loadstring(setter)
+							if not setterChunk then return false, setterErr end
+							local ok, err = pcall(setterChunk(), targetComp, targetTool, settings)
+							if not ok then return false, err end
+							local copied = copy_textplus_style(comp, targetComp)
+							print(string.format("[AutoSubs] Full Text+ style copied: %d inputs", copied))
+							return true
+						end
+
+						local updated, failed = 0, 0
+						local firstError = nil
+						if not applyAll then
+							local ok, err = apply_to(comp, tool)
+							if ok then updated = 1 else failed = 1; firstError = err end
+						else
+							local resolve = resolve_object()
+							local projectManager = resolve and resolve:GetProjectManager()
+							local project = projectManager and projectManager:GetCurrentProject()
+							local timeline = project and project:GetCurrentTimeline()
+							if not timeline then
+								print("[AutoSubs] Cannot match style to all captions: no active timeline")
+								return
+							end
+
+							local seen = {}
+							local trackCount = timeline:GetTrackCount("video") or 0
+							for trackIndex = 1, trackCount do
+								local items = timeline:GetItemListInTrack("video", trackIndex) or {}
+								for _, item in ipairs(items) do
+									local itemComp = item:GetFusionCompCount() > 0
+										and item:GetFusionCompByIndex(1)
+									local target = find_autosubs(itemComp)
+									if itemComp and target then
+										local idOk, itemId = pcall(item.GetUniqueId, item)
+										local key = idOk and tostring(itemId) or tostring(itemComp)
+										if not seen[key] then
+											seen[key] = true
+											local ok, err = apply_to(itemComp, target)
+											if ok then
+												updated = updated + 1
+											else
+												failed = failed + 1
+												firstError = firstError or err
+											end
+										end
+									end
+								end
+							end
+						end
+						local scope = applyAll and "all captions" or "this caption"
+						local state = string.format("style matched to %s: updated=%d failed=%d", scope, updated, failed)
+						tool:SetData("AutoSubs.LastStyleMatch", state)
+						print("[AutoSubs] " .. state .. (firstError and (" error=" .. tostring(firstError)) or ""))
+					end
+				]],
 				ApplyHighlight = [[
 					return function(comp, tool)
 						local STYLES = {"Fill", "Outline", "Shadow", "Bubble"}
@@ -814,7 +1162,7 @@
 							Shadow = 3,
 							Bubble = 4
 						}
-						local CHANNELS = { "Red", "Green", "Blue" } -- exclude opacity for now as it interferes with other effects
+						local CHANNELS = { "Red", "Green", "Blue" }
 						local INTERNAL_CODES = { Red = 2401, Green = 2402, Blue = 2403, Enabled = 2000 } -- Note: Opacity = 2600
 
 						loadstring(tool:GetData("UpdateAllStyleColors"))()(comp, tool)
@@ -847,11 +1195,13 @@
 							return base
 						end
 
-						-- Build a StyledText Array where word at `activeIndex` uses `highlight` colors and the rest use `base`
-						local function build_style_array(wordTiming, activeIndex, highlight, base, styleId)
+						-- Build a StyledText Array where the spoken word and manually emphasized
+						-- words use the preset's highlight style.
+						local function build_style_array(wordTiming, activeIndex, highlight, base, styleId, highlightEnabled)
 							local array = {}
 							for j, word in ipairs(wordTiming) do
-								local style = j == activeIndex and highlight or base
+								local isHighlighted = highlightEnabled and (j == activeIndex or word.emphasized == true)
+								local style = isHighlighted and highlight or base
 								for key, internalCode in pairs(INTERNAL_CODES) do
 									table.insert(array, {
 										internalCode,
@@ -897,6 +1247,8 @@
 
 						-- (0=Fill, 1=Outline, 2=Shadow, 3=Bubble)
 						local styleId = tool:GetInput("HighlightStyle")
+						local singleWord = tool:GetInput("AnimationLevel") == 1
+						local highlightEnabled = tool:GetInput("HighlightEnabled") == 1
 
 						-- TextPlus input suffixes are 1-based (e.g. Red1, Red2).
 						-- CharacterLevelStyling style indices appear to be 0-based.
@@ -918,7 +1270,24 @@
 							local revealFrame = word.revealFrame or word.startFrame
 							local rawStartFrame = revealFrame + (i > 1 and transitionFrames or 0)
 							local startFrame = math.min(rawStartFrame, maxFrame)
-							local styleArray = build_style_array(wordTiming, i, highlight, base, styleId)
+							local visibleTiming = wordTiming
+							local visibleIndex = i
+							if singleWord then
+								local baseIndex = word.startIndex or 0
+								visibleTiming = {}
+								table.insert(visibleTiming, {
+									startIndex = 0,
+									endIndex = (word.endIndex or baseIndex) - baseIndex,
+									emphasized = word.emphasized,
+								})
+								visibleIndex = 1
+							end
+							-- Literal word mode changes the actual text to the one visible
+							-- word. Keep the highlight range relative to that text.
+							local styleArray = build_style_array(
+								visibleTiming, visibleIndex, highlight, base, styleId,
+								highlightEnabled
+							)
 
 							keyframes[startFrame] = make_keyframe(keyframeIndex, styleArray)
 							keyframeIndex = keyframeIndex + 1
@@ -967,18 +1336,33 @@
 				ToggleHighlight = [[
 					return function(comp, tool)
 						local isEnabled = tool:GetInput("HighlightEnabled") == 1
-						local func = isEnabled
-        					and tool:GetData("ApplyHighlight") 
-        					or tool:GetData("RemoveHighlight")
-    					loadstring(func)()(comp, tool)
+						local singleWord = tool:GetInput("AnimationLevel") == 1
+						local func
+						if isEnabled then
+							func = tool:GetData("ApplyHighlight")
+						else
+							func = tool:GetData("RemoveHighlight")
+						end
+						if type(func) == "string" then
+							loadstring(func)()(comp, tool)
+						else
+							print("[AutoSubs] Highlight helper is not Lua source: " .. type(func))
+						end
 					end
 				]],
 				UpdateHighlight = [[
 					return function(comp, tool)
-						-- Must update Highlight keyframes (if enabled)
+						-- Word-by-word mode also uses these keyframes to keep the style
+						-- aligned with the one literal word currently on screen.
 						local isEnabled = tool:GetInput("HighlightEnabled") == 1
+						local singleWord = tool:GetInput("AnimationLevel") == 1
 						if isEnabled then
-    					    loadstring(tool:GetData("ApplyHighlight"))()(comp, tool)
+							local func = tool:GetData("ApplyHighlight")
+							if type(func) == "string" then
+								loadstring(func)()(comp, tool)
+							end
+						else
+							loadstring(tool:GetData("RemoveHighlight"))()(comp, tool)
 						end
 					end
 				]],
@@ -1111,6 +1495,7 @@
 							LINKID_DataType = "Number",
 							INPID_InputControl = "LabelControl",
 							INP_Passive = true,
+							IC_Visible = true,
 							LINKS_Name = "Text",
 						},
 						Text = {
@@ -1126,13 +1511,10 @@
 							INPS_ExecuteOnChange = [[
 								local text = tool:GetInput("Text")
 								if text then
-									tool:SetInput("StyledText", text)
-									-- Sync CharacterLevelStyling1.Text so the Follower1 -> CLS
-									-- binding chain re-evaluates with the correct text on playback.
-									local cls = comp:FindTool("CharacterLevelStyling1")
-									if cls then
-										cls:SetInput("Text", text)
-									end
+									tool:SetData("AutoSubs.FullCaptionText", text)
+									-- TextSequence is the single source of truth for the visible
+									-- string. Do not write directly to the connected Text+ inputs:
+									-- that would replace the sequence with a static final value.
 									local func = tool:GetData("UpdateTextContent")
 									if func then
 										loadstring(func)()(comp, tool, text)
@@ -1149,6 +1531,7 @@
 							INP_Default = 1,
 							LINKID_DataType = "Number",
 							INP_Passive = true,
+							IC_Visible = true,
 							INPID_InputControl = "LabelControl",
 						},
 						AnimationLevel = {
@@ -1163,13 +1546,27 @@
 							INP_MinScale = 0,
 							INP_External = false,
 							INP_Passive = true,
+							IC_Visible = true,
 							INP_MinAllowed = 0,
 							{ CCS_AddString = "Segment Level" },
 							{ CCS_AddString = "Word by Word" },
 							INPS_ExecuteOnChange = [[
 								local func = tool:GetData("ApplyAnimationLevel")
-								if func then loadstring(func)()(comp, tool) end
-							]]
+								if type(func) == "string" then
+									local chunk, err = loadstring(func)
+									if chunk then
+										local ok, runErr = pcall(chunk(), comp, tool)
+										if not ok then print("[AutoSubs] Animation level update failed: " .. tostring(runErr)) end
+									else
+										print("[AutoSubs] Animation level update could not load: " .. tostring(err))
+									end
+						end
+						local visibility = tool:GetData("UpdateAnimationControlVisibility")
+						if visibility then
+							local chunk = loadstring(visibility)
+							if chunk then pcall(chunk(), tool) end
+						end
+			]]
 						},
 						ModifyWordTiming = {
 							LINKS_Name = "Adjust Word Timing",
@@ -1200,16 +1597,18 @@
 							INP_Integer = true,
 							INP_Default = 1,
 							INP_Passive = true,
+							IC_Visible = true,
 							INP_External = false,
 							CBC_TriState = false,
 						},
 						PopInEnabled = {
-							LINKS_Name = "Pop In",
+							LINKS_Name = "Word Pop",
 							LINKID_DataType = "Number",
 							INPID_InputControl = "CheckboxControl",
 							INP_Integer = true,
 							INP_Default = 0,
 							INP_Passive = true,
+							IC_Visible = true,
 							INP_External = false,
 							CBC_TriState = false,
 						},
@@ -1220,6 +1619,7 @@
 							INP_Integer = true,
 							INP_Default = 0,
 							INP_Passive = true,
+							IC_Visible = true,
 							INP_External = false,
 							CBC_TriState = false,
 						},
@@ -1230,6 +1630,7 @@
 							INP_Integer = true,
 							INP_Default = 2,
 							INP_Passive = true,
+							IC_Visible = true,
 							INP_External = false,
 							INP_MinAllowed = 0,
 							INP_MaxAllowed = 2,
@@ -1244,6 +1645,7 @@
 							IC_Steps = 0,
 							INP_MaxScale = 1,
 							INP_Passive = true,
+							IC_Visible = true,
 							INP_External = false,
 							INP_Default = 0.2,
 							INP_MinScale = 0,
@@ -1260,7 +1662,36 @@
 							IC_Visible = true,
 							INP_Passive = true,
 							BTNCS_Execute = [[
-								loadstring(tool:GetData("SetAnimations"))()(comp, tool)
+								local animationFunc = tool:GetData("SetAnimations")
+								if type(animationFunc) == "string" then
+									local chunk, err = loadstring(animationFunc)
+									if chunk then
+										local ok, runErr = pcall(chunk(), comp, tool)
+										if not ok then print("[AutoSubs] Animation update failed: " .. tostring(runErr)) end
+									else
+										print("[AutoSubs] Animation update could not load: " .. tostring(err))
+									end
+								end
+								local timing = tool:GetData("WordTiming")
+								local timingFunc = tool:GetData("ApplyWordTiming")
+								if timing and type(timingFunc) == "string" then
+									local chunk, err = loadstring(timingFunc)
+									if chunk then
+										local ok, runErr = pcall(chunk(), comp, tool, timing)
+										if not ok then print("[AutoSubs] Word timing update failed: " .. tostring(runErr)) end
+									else
+										print("[AutoSubs] Word timing update could not load: " .. tostring(err))
+									end
+								end
+								local state = string.format(
+									"level=%s mode=one-word pop=%s slide=%s fade=%s",
+									tostring(tool:GetInput("AnimationLevel")),
+									tostring(tool:GetInput("PopInEnabled")),
+									tostring(tool:GetInput("SlideUpEnabled")),
+									tostring(tool:GetInput("FadeEnabled"))
+								)
+								tool:SetData("AutoSubs.LastAnimationState", state)
+								print("[AutoSubs] Animation settings applied: " .. state)
 							]],
 						},
 						HighlightLabel = {
@@ -1272,6 +1703,7 @@
 							INP_Default = 1,
 							LINKID_DataType = "Number",
 							INP_Passive = true,
+							IC_Visible = true,
 							INPID_InputControl = "LabelControl",
 						},
 						HighlightEnabled = {
@@ -1287,6 +1719,7 @@
 							INP_MinScale = 0,
 							INP_External = false,
 							INP_Passive = false,
+							IC_Visible = true,
 							INP_MinAllowed = 0,
 							INPS_ExecuteOnChange = [[
 								local func = tool:GetData("ToggleHighlight")
@@ -1303,7 +1736,8 @@
 							IC_Visible = true,
 							INP_Passive = true,
 							BTNCS_Execute = [[
-								loadstring(tool:GetData("UpdateHighlight"))()(comp, tool)
+								local func = tool:GetData("UpdateHighlight")
+								if type(func) == "string" then loadstring(func)()(comp, tool) end
 							]],
 						},
 						HighlightStyle = {
@@ -1317,6 +1751,7 @@
 							INP_MinScale = 0,
 							INP_External = false,
 							INP_Passive = true,
+							IC_Visible = true,
 							INP_MinAllowed = 0,
 							{ CCS_AddString = "Fill" },
 							{ CCS_AddString = "Outline" },
@@ -1324,7 +1759,7 @@
 							{ CCS_AddString = "Bubble" },
 							INPS_ExecuteOnChange = [[
 								local func = tool:GetData("UpdateHighlight")
-								if func then
+								if type(func) == "string" then
 									loadstring(func)()(comp, tool)
 								end
 							]],
@@ -1341,6 +1776,7 @@
 							INP_SplineType = "Default",
 							INP_External = false,
 							INP_Passive = true,
+							IC_Visible = true,
 							LINKS_Name = "Extend Horizontal",
 							INPS_ExecuteOnChange = [[
 								tool:SetInput("ExtendHorizontal4", tool:GetInput("HighlightExtendHorizontal"))
@@ -1358,6 +1794,7 @@
 							INP_SplineType = "Default",
 							INP_External = false,
 							INP_Passive = true,
+							IC_Visible = true,
 							LINKS_Name = "Extend Vertical",
 							INPS_ExecuteOnChange = [[
 								tool:SetInput("ExtendVertical4", tool:GetInput("HighlightExtendVertical"))
@@ -1375,6 +1812,7 @@
 							INP_SplineType = "Default",
 							INP_External = false,
 							INP_Passive = true,
+							IC_Visible = true,
 							LINKS_Name = "Round",
 							INPS_ExecuteOnChange = [[
 								tool:SetInput("Round4", tool:GetInput("HighlightRound"))
@@ -1429,6 +1867,7 @@
 							INP_Default = 1,
 							LINKID_DataType = "Number",
 							INP_Passive = true,
+							IC_Visible = true,
 							INPID_InputControl = "LabelControl",
 						},
 						FillEnabled = {
@@ -1444,12 +1883,13 @@
 							INP_MinScale = 0,
 							INP_External = false,
 							INP_Passive = false,
+							IC_Visible = true,
 							INP_MinAllowed = 0,
 							INPS_ExecuteOnChange = [[
 								-- Add nil check because ExecuteOnChange can fire multiple times during initialization
 								-- before UpdateStyleColors data is available, while button clicks only run after full load
 								local func = tool:GetData("UpdateStyleColor")
-								if func then
+								if type(func) == "string" then
 									loadstring(func)()(comp, tool, "Fill")
 								end
 							]],
@@ -1515,6 +1955,7 @@
 							INP_Default = 1,
 							LINKID_DataType = "Number",
 							INP_Passive = true,
+							IC_Visible = true,
 							INPID_InputControl = "LabelControl",
 						},
 						OutlineEnabled = {
@@ -1530,6 +1971,7 @@
 							INP_MinScale = 0,
 							INP_External = false,
 							INP_Passive = false,
+							IC_Visible = true,
 							INP_MinAllowed = 0,
 							INPS_ExecuteOnChange = [[
 								-- Add nil check because ExecuteOnChange can fire multiple times during initialization
@@ -1558,6 +2000,7 @@
 							IC_Steps = 0,
 							INP_MaxScale = 0.2,
 							INP_Passive = true,
+							IC_Visible = true,
 							INP_External = false,
 							INP_Default = 0.08,
 							INP_MinScale = 0,
@@ -1615,6 +2058,7 @@
 							INP_Default = 1,
 							LINKID_DataType = "Number",
 							INP_Passive = true,
+							IC_Visible = true,
 							INPID_InputControl = "LabelControl",
 						},
 						ShadowEnabled = {
@@ -1630,6 +2074,7 @@
 							INP_MinScale = 0,
 							INP_External = false,
 							INP_Passive = false,
+							IC_Visible = true,
 							INP_MinAllowed = 0,
 							INPS_ExecuteOnChange = [[
 								-- Add nil check because ExecuteOnChange can fire multiple times during initialization
@@ -1705,6 +2150,7 @@
 							INP_MinScale = 0,
 							INP_External = false,
 							INP_Passive = false,
+							IC_Visible = true,
 							INP_MinAllowed = 0,
 							INPS_ExecuteOnChange = [[
 								local func = tool:GetData("UpdateWrap")
@@ -1725,11 +2171,64 @@
 							INP_SplineType = "Default",
 							INP_External = false,
 							INP_Passive = false,
+							IC_Visible = true,
 							LINKS_Name = "Wrap Width",
 							INPS_ExecuteOnChange = [[
 								local func = tool:GetData("UpdateWrap")
 								if func then
 									loadstring(func)()(comp, tool)
+								end
+							]],
+						},
+						StyleMatchingLabel = {
+							LINKS_Name = "Match Style",
+							INP_Integer = false,
+							LBLC_DropDownButton = true,
+							LBLC_NumInputs = 2,
+							INP_SplineType = "Default",
+							INP_Default = 1,
+							LINKID_DataType = "Number",
+							INPID_InputControl = "LabelControl",
+							INP_Passive = true,
+							IC_Visible = true,
+						},
+						MatchStyleAll = {
+							LINKS_Name = "Copy Full Text+ Style to All Captions",
+							LINKID_DataType = "Number",
+							IC_NoLabel = false,
+							INPID_InputControl = "ButtonControl",
+							IC_Visible = true,
+							INP_Passive = true,
+							BTNCS_Execute = [[
+								local func = tool:GetData("MatchStyle")
+								if type(func) == "string" then
+									local chunk, err = loadstring(func)
+									if chunk then
+										local ok, runErr = pcall(chunk(), comp, tool, true)
+										if not ok then print("[AutoSubs] Match Style failed: " .. tostring(runErr)) end
+									else
+										print("[AutoSubs] Match Style could not load: " .. tostring(err))
+									end
+								end
+							]],
+						},
+						MatchStyleCurrent = {
+							LINKS_Name = "Apply Full Text+ Style to This Caption",
+							LINKID_DataType = "Number",
+							IC_NoLabel = false,
+							INPID_InputControl = "ButtonControl",
+							IC_Visible = true,
+							INP_Passive = true,
+							BTNCS_Execute = [[
+								local func = tool:GetData("MatchStyle")
+								if type(func) == "string" then
+									local chunk, err = loadstring(func)
+									if chunk then
+										local ok, runErr = pcall(chunk(), comp, tool, false)
+										if not ok then print("[AutoSubs] Apply Style failed: " .. tostring(runErr)) end
+									else
+										print("[AutoSubs] Apply Style could not load: " .. tostring(err))
+									end
 								end
 							]],
 						},
@@ -1824,13 +2323,23 @@
 						[85] = { 0, Flags = { StepIn = true } },
 					}
 				},
+				TextSequence = BezierSpline {
+					SplineColor = { Red = 240, Green = 105, Blue = 156 },
+					NameSet = true,
+					KeyFrames = {
+						[0] = { 0, Flags = { StepIn = true, LockedY = true }, Value = StyledText { Value = "Subtitle Example Text" } }
+					}
+				},
 				CharacterLevelStyling1 = StyledTextCLS {
 					CtrlWZoom = false,
 					Inputs = {
 						TransformRotation = Input { Value = 1, },
 						SelectElement = Input { Value = 1, },
 						Softness = Input { Value = 1, },
-						Text = Input { Value = "Subtitle Example Text", },
+						Text = Input {
+							SourceOp = "TextSequence",
+							Source = "Value",
+						},
 						CharacterLevelStyling = Input {
 							SourceOp = "CharacterLevelStyling1RightclickHeretoAnimateCharacterLevelStyling",
 							Source = "Value",
@@ -1965,23 +2474,28 @@
 					Source = "Font",
 					ControlGroup = 4,
 					Page = "Text",
+					IC_Visible = true,
 				},
 				Style = InstanceInput {
 					SourceOp = "Template",
 					Source = "Style",
 					ControlGroup = 4,
 					Page = "Text",
+					IC_Visible = true,
 				},
 				TextSize = InstanceInput {
 					SourceOp = "Template",
 					Source = "Size",
 					Default = 0.08,
 					Page = "Text",
+					IC_Visible = true,
 				},
 				TextPosition = InstanceInput {
 					SourceOp = "Template",
 					Source = "Center",
 					Name = "Center",
+					Page = "Text",
+					IC_Visible = true,
 				},
 				WrapEnabled = InstanceInput {
 					SourceOp = "Template",
@@ -2232,6 +2746,21 @@
 				UpdateShadowColor = InstanceInput {
 					SourceOp = "Template",
 					Source = "UpdateShadowColor",
+					Page = "Style",
+				},
+				StyleMatchingLabel = InstanceInput {
+					SourceOp = "Template",
+					Source = "StyleMatchingLabel",
+					Page = "Style",
+				},
+				MatchStyleAll = InstanceInput {
+					SourceOp = "Template",
+					Source = "MatchStyleAll",
+					Page = "Style",
+				},
+				MatchStyleCurrent = InstanceInput {
+					SourceOp = "Template",
+					Source = "MatchStyleCurrent",
 					Page = "Style",
 				},
 				-- Multiple InstanceInputs can point to the same source control.

@@ -614,6 +614,7 @@
     "replaceAll": "Replace All ({{count}})"
   },
   "captions": {
+    "preview": { "title": "Caption preview", "approximate": "App preview · Final look in Resolve", "chooseStyle": "Choose caption style", "pause": "Pause preview", "play": "Play preview", "edit": "Edit preview style", "font": "Font", "fontStyle": "Font style", "chooseFontStyle": "Choose a style", "searchFont": "Search installed fonts", "noFonts": "No matching installed fonts", "fontUnavailable": "Choose an installed font", "size": "Size", "fill": "Fill", "outline": "Outline", "shadow": "Shadow", "highlight": "Highlight", "saveCopy": "Save as new style", "save": "Save style" },
     "track": {
       "label": "Output track",
       "placeholder": "Choose a track",
@@ -650,12 +651,18 @@
     "sentAgain": "Sent · Send again",
     "title": "Output settings",
     "batchStyle": {
+      "apply": "Apply style",
       "applyAll": "Update timeline styles",
+      "sourceCurrent": "Copy selected style",
+      "sourcePreset": "Use app preset",
+      "scopeAll": "All transcript captions",
+      "scopeCurrent": "Selected caption",
       "updating": "Updating styles...",
       "success": "Updated {{count}} caption clips",
       "noMatches": "No matching AutoSubs clips found",
       "partial": "Updated {{updated}} clips, {{failed}} failed",
-      "failed": "Couldn't update timeline styles"
+      "failed": "Couldn't update timeline styles",
+      "scopeTrack": "Captions on this track"
     },
     "send": {
       "adding": "Sending...",
